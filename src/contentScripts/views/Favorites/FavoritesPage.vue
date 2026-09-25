@@ -20,7 +20,6 @@ import type { CollectedFavoriteSeason, CollectedFavoriteSeasonsResult, FavoriteS
 import { useTopBarStore } from '~/stores/topBarStore'
 import api from '~/utils/api'
 import {
-  enrichFavoriteSeasonMediaFaces,
   FAVORITE_SEASON_PAGE_SIZE,
   fetchFavoriteSeasonPage,
   mergeFavoriteSeasonPage,
@@ -81,6 +80,12 @@ const itemMenuStyles = ref<CSSProperties>({})
 const draggedFavoriteResources = ref<FavoriteItem[]>([])
 const dragDropTarget = ref<number | 'trash' | null>(null)
 let contentRequestVersion = 0
+let disposed = false
+
+onBeforeUnmount(() => {
+  disposed = true
+  contentRequestVersion++
+})
 
 const isDraggingFavoriteResources = computed(() => draggedFavoriteResources.value.length > 0)
 
@@ -623,18 +628,23 @@ function getFavoriteResourceParam(resources: Array<FavoriteResource | FavoriteIt
   return resources.map(item => getFavoriteResourceKey(item)).join(',')
 }
 
-function removeFavoriteResourcesFromList(resources: Array<FavoriteResource | FavoriteItem>) {
-  const removedKeys = new Set(resources.map(item => getFavoriteResourceKey(item)))
+function removeResourcesFromList(categoryId: number, resourceKeys: string[], requestVersion: number) {
+  const category = favoriteCategories.find(item => item.id === categoryId)
+  if (category)
+    category.media_count = Math.max(0, category.media_count - resourceKeys.length)
+
+  if (requestVersion !== contentRequestVersion || favoriteView.value !== 'video' || selectedCategory.value?.id !== categoryId)
+    return
+
+  const selectedKeys = new Set(resourceKeys)
   for (let index = favoriteResources.length - 1; index >= 0; index--) {
-    if (removedKeys.has(getFavoriteResourceKey(favoriteResources[index])))
+    if (selectedKeys.has(getFavoriteResourceKey(favoriteResources[index])))
       favoriteResources.splice(index, 1)
   }
-  if (selectedCategory.value)
-    selectedCategory.value.media_count = Math.max(0, selectedCategory.value.media_count - removedKeys.size)
-  selectedResourceKeys.value = selectedResourceKeys.value.filter(key => !removedKeys.has(key))
+  selectedResourceKeys.value = selectedResourceKeys.value.filter(key => !selectedKeys.has(key))
 }
 
-function increaseCategoryCount(categoryId: number, count: number) {
+function increaseTargetCategoryCount(categoryId: number, count: number) {
   const category = favoriteCategories.find(item => item.id === categoryId)
   if (category)
     category.media_count += count
@@ -644,11 +654,15 @@ async function deleteFavoriteResources(resources: FavoriteItem[]) {
   if (!selectedCategory.value || resources.length === 0 || isBatchOperating.value)
     return false
 
+  const categoryId = selectedCategory.value.id
+  const resourceKeys = resources.map(getFavoriteResourceKey)
+  const requestVersion = contentRequestVersion
+  const accountId = getUserID()
   isBatchOperating.value = true
   try {
     const res = await api.favorite.patchDelFavoriteResources({
-      resources: getFavoriteResourceParam(resources),
-      media_id: selectedCategory.value.id,
+      resources: resourceKeys.join(','),
+      media_id: categoryId,
       csrf: getCSRF(),
     })
     if (res.code !== 0) {
@@ -656,9 +670,11 @@ async function deleteFavoriteResources(resources: FavoriteItem[]) {
       return false
     }
 
-    removeFavoriteResourcesFromList(resources)
-    notifyTopBarFavoritesChanged()
-    return true
+    if (getUserID() === accountId) {
+      removeResourcesFromList(categoryId, resourceKeys, requestVersion)
+      notifyTopBarFavoritesChanged()
+    }
+    return requestVersion === contentRequestVersion && getUserID() === accountId
   }
   finally {
     isBatchOperating.value = false
@@ -669,13 +685,18 @@ async function moveFavoriteResources(resources: FavoriteItem[], destination: Cat
   if (!selectedCategory.value || resources.length === 0 || isBatchOperating.value)
     return false
 
+  const categoryId = selectedCategory.value.id
+  const targetId = destination.id
+  const resourceKeys = resources.map(getFavoriteResourceKey)
+  const requestVersion = contentRequestVersion
+  const accountId = getUserID()
   isBatchOperating.value = true
   try {
     const res = await api.favorite.moveFavoriteResources({
-      resources: getFavoriteResourceParam(resources),
-      src_media_id: selectedCategory.value.id,
-      tar_media_id: destination.id,
-      mid: getUserID(),
+      resources: resourceKeys.join(','),
+      src_media_id: categoryId,
+      tar_media_id: targetId,
+      mid: accountId,
       csrf: getCSRF(),
     })
     if (res.code !== 0) {
@@ -683,10 +704,12 @@ async function moveFavoriteResources(resources: FavoriteItem[], destination: Cat
       return false
     }
 
-    increaseCategoryCount(destination.id, resources.length)
-    removeFavoriteResourcesFromList(resources)
-    notifyTopBarFavoritesChanged()
-    return true
+    if (getUserID() === accountId) {
+      increaseTargetCategoryCount(targetId, resourceKeys.length)
+      removeResourcesFromList(categoryId, resourceKeys, requestVersion)
+      notifyTopBarFavoritesChanged()
+    }
+    return requestVersion === contentRequestVersion && getUserID() === accountId
   }
   finally {
     isBatchOperating.value = false
@@ -768,42 +791,89 @@ function selectTargetCategory(category: CategoryItem) {
 }
 
 async function handleBatchDelete() {
-  if (!selectedCategory.value || selectedCount.value === 0)
+  if (!selectedCategory.value || selectedCount.value === 0 || isBatchOperating.value)
     return
-  const result = await showConfirmDialog(t('favorites.batch_unfavorite_confirm', { count: selectedCount.value }))
-  if (!result)
-    return
+  const categoryId = selectedCategory.value.id
+  const resourceKeys = selectedFavoriteResources.value.map(getFavoriteResourceKey)
+  const requestVersion = contentRequestVersion
+  const accountId = getUserID()
+  isBatchOperating.value = true
+  try {
+    const result = await showConfirmDialog(t('favorites.batch_unfavorite_confirm', { count: resourceKeys.length }))
+    if (!result || requestVersion !== contentRequestVersion || getUserID() !== accountId)
+      return
 
-  if (await deleteFavoriteResources([...selectedFavoriteResources.value]))
-    closeBatchManage()
+    const res = await api.favorite.patchDelFavoriteResources({
+      resources: resourceKeys.join(','),
+      media_id: categoryId,
+      csrf: getCSRF(),
+    })
+    if (res.code === 0 && getUserID() === accountId) {
+      removeResourcesFromList(categoryId, resourceKeys, requestVersion)
+      notifyTopBarFavoritesChanged()
+    }
+  }
+  finally {
+    isBatchOperating.value = false
+  }
 }
 
 async function handleBatchMove() {
-  if (!selectedCategory.value || !targetCategory.value || selectedCount.value === 0)
+  if (!selectedCategory.value || !targetCategory.value || selectedCount.value === 0 || isBatchOperating.value)
     return
 
-  if (await moveFavoriteResources([...selectedFavoriteResources.value], targetCategory.value))
-    closeBatchManage()
+  const categoryId = selectedCategory.value.id
+  const targetId = targetCategory.value.id
+  const resourceKeys = selectedFavoriteResources.value.map(getFavoriteResourceKey)
+  const requestVersion = contentRequestVersion
+  const accountId = getUserID()
+  isBatchOperating.value = true
+  try {
+    const res = await api.favorite.moveFavoriteResources({
+      resources: resourceKeys.join(','),
+      src_media_id: categoryId,
+      tar_media_id: targetId,
+      mid: accountId,
+      csrf: getCSRF(),
+    })
+    if (res.code === 0 && getUserID() === accountId) {
+      increaseTargetCategoryCount(targetId, resourceKeys.length)
+      removeResourcesFromList(categoryId, resourceKeys, requestVersion)
+      if (requestVersion === contentRequestVersion)
+        closeBatchManage()
+      notifyTopBarFavoritesChanged()
+    }
+  }
+  finally {
+    isBatchOperating.value = false
+  }
 }
 
 async function handleBatchCopy() {
-  if (!selectedCategory.value || !targetCategory.value || selectedCount.value === 0)
+  if (!selectedCategory.value || !targetCategory.value || selectedCount.value === 0 || isBatchOperating.value)
     return
 
+  const categoryId = selectedCategory.value.id
+  const targetId = targetCategory.value.id
+  const resourceKeys = selectedFavoriteResources.value.map(getFavoriteResourceKey)
+  const requestVersion = contentRequestVersion
+  const accountId = getUserID()
   isBatchOperating.value = true
   try {
-    const copiedCount = selectedCount.value
     const res = await api.favorite.copyFavoriteResources({
-      resources: getFavoriteResourceParam(selectedFavoriteResources.value),
-      src_media_id: selectedCategory.value.id,
-      tar_media_id: targetCategory.value.id,
-      mid: getUserID(),
+      resources: resourceKeys.join(','),
+      src_media_id: categoryId,
+      tar_media_id: targetId,
+      mid: accountId,
       csrf: getCSRF(),
     })
-    if (res.code === 0) {
-      increaseCategoryCount(targetCategory.value.id, copiedCount)
-      resetBatchSelection()
-      closeBatchTransferDialog()
+    if (res.code === 0 && getUserID() === accountId) {
+      increaseTargetCategoryCount(targetId, resourceKeys.length)
+      if (requestVersion === contentRequestVersion) {
+        const copiedKeys = new Set(resourceKeys)
+        selectedResourceKeys.value = selectedResourceKeys.value.filter(key => !copiedKeys.has(key))
+        closeBatchTransferDialog()
+      }
       notifyTopBarFavoritesChanged()
     }
   }
@@ -950,8 +1020,9 @@ async function getFavoriteSeasonResources(
   pn: number,
   requestVersion = contentRequestVersion,
 ) {
+  const accountId = getUserID()
   const page = await fetchFavoriteSeasonPage(seasonId, pn, FAVORITE_SEASON_PAGE_SIZE, selectedSeason.value?.type)
-  if (requestVersion !== contentRequestVersion)
+  if (disposed || requestVersion !== contentRequestVersion || getUserID() !== accountId)
     return
 
   if (!page.ok) {
@@ -969,10 +1040,8 @@ async function getFavoriteSeasonResources(
     pageSize: FAVORITE_SEASON_PAGE_SIZE,
   })
 
-  loadedSeasonMedias.value = await enrichFavoriteSeasonMediaFaces(merged.medias)
-  if (requestVersion !== contentRequestVersion)
-    return
-
+  // 合集卡片隐藏作者信息，直接展示列表，不额外请求 UP 主头像。
+  loadedSeasonMedias.value = merged.medias
   loadedSeasonComplete.value = !merged.hasMore
   noMoreContent.value = !merged.hasMore
   activatedCategoryCover.value = page.cover || selectedSeason.value?.cover || ''
@@ -1123,11 +1192,31 @@ function jumpToLoginPage() {
 }
 
 async function handleUnfavorite(favoriteResource: FavoriteResource) {
-  const result = await showConfirmDialog(
-    t('favorites.unfavorite_confirm'),
-  )
-  if (result)
-    await deleteFavoriteResources([favoriteResource as FavoriteItem])
+  if (!selectedCategory.value || isBatchOperating.value)
+    return
+
+  const categoryId = selectedCategory.value.id
+  const requestVersion = contentRequestVersion
+  const accountId = getUserID()
+  isBatchOperating.value = true
+  try {
+    const result = await showConfirmDialog(t('favorites.unfavorite_confirm'))
+    if (!result || requestVersion !== contentRequestVersion || getUserID() !== accountId)
+      return
+
+    const res = await api.favorite.patchDelFavoriteResources({
+      resources: `${favoriteResource.id}:${favoriteResource.type}`,
+      media_id: categoryId,
+      csrf: getCSRF(),
+    })
+    if (res.code === 0 && getUserID() === accountId) {
+      removeResourcesFromList(categoryId, [getFavoriteResourceKey(favoriteResource)], requestVersion)
+      notifyTopBarFavoritesChanged()
+    }
+  }
+  finally {
+    isBatchOperating.value = false
+  }
 }
 
 function isMusic(item: FavoriteResource) {
