@@ -19,12 +19,6 @@ export interface DisplayForwardVideo {
   bvid?: string
 }
 
-export interface WatchLaterTarget {
-  aid?: number | string
-  bvid?: string
-  epid?: number
-}
-
 export interface DisplayAdditional {
   title: string
   desc: string
@@ -50,7 +44,8 @@ export interface DisplayAdditional {
 
 export interface DisplayMoment {
   id: string
-  author: { mid: string, name: string, face: string }
+  /** 非用户作者（合集/番剧等）的 mid 为空串，跳转链接通过 url（来自接口 jump_url）提供 */
+  author: { mid: string; name: string; face: string; url?: string }
   publishedAt: number
   title: string
   text: string
@@ -69,12 +64,20 @@ export interface DisplayMoment {
   forwardCount?: number
   isForwardDisabled?: boolean
   commentCount: number
+  /** 接口三点菜单是否提供删除；旧缓存缺少该字段时按作者是否为当前账号推断。 */
+  canDelete?: boolean
+  /** 三点菜单删除项附带的提交参数 */
+  deleteParams?: Record<string, unknown>
+  /** 接口三点菜单是否提供举报 */
+  canReport?: boolean
   /** 使用当前动态的 basic 字段定位评论区，转发不能继承原动态的评论区。 */
-  commentTarget?: { oid: string, type: number }
+  commentTarget?: { oid: string; type: number }
   /** 动态列表接口附带的评论互动摘要（type = 1） */
   hotComment?: {
     text: string
     richText: DisplayRichTextSegment[]
+    /** 热评作者 mid，取自摘要富文本的 @ 节点；用于在评论区匹配同一条评论 */
+    authorMid?: string
   }
   url: string
   isVideo: boolean
@@ -117,6 +120,7 @@ export interface DisplayMoment {
   forward?: {
     author: string
     authorMid?: string
+    authorUrl?: string
     authorFace?: string
     authorAction?: string
     title: string

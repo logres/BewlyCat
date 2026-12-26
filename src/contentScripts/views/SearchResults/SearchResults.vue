@@ -4,9 +4,13 @@ import { storeToRefs } from 'pinia'
 import { computed, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 
+import type { QuickSettingsMenuItem } from '~/components/QuickSettingsMenu.vue'
+import QuickSettingsMenu from '~/components/QuickSettingsMenu.vue'
+import SegmentIndicator from '~/components/SegmentIndicator.vue'
 import { useBewlyApp } from '~/composables/useAppProvider'
 import { settings } from '~/logic'
 import { useTopBarStore } from '~/stores/topBarStore'
+import { dispatchCommittedPushStateEvent } from '~/utils/searchNavigation'
 
 import SearchCategoryTabs from './components/SearchCategoryTabs.vue'
 import SearchLiveFilters from './components/SearchLiveFilters.vue'
@@ -24,7 +28,15 @@ function getKeywordFromUrl(): string {
 const keyword = ref<string>(getKeywordFromUrl())
 const { t } = useI18n()
 const normalizedKeyword = computed(() => (keyword.value || '').trim())
-const CATEGORY_KEYS: SearchCategory[] = ['all', 'video', 'bangumi', 'media_ft', 'user', 'live', 'article']
+const CATEGORY_KEYS: SearchCategory[] = [
+  'all',
+  'video',
+  'bangumi',
+  'media_ft',
+  'user',
+  'live',
+  'article',
+]
 
 // 设置页面标题
 const pageTitle = computed(() => {
@@ -70,10 +82,16 @@ function updateUrlParams(params: Record<string, string | number | undefined | nu
 
   Object.entries(params).forEach(([key, value]) => {
     // pn=1 时删除参数，其他默认值也删除
-    if (value === undefined || value === null || value === '' || value === 0 || value === 'all' || (key === 'pn' && value === 1)) {
+    if (
+      value === undefined ||
+      value === null ||
+      value === '' ||
+      value === 0 ||
+      value === 'all' ||
+      (key === 'pn' && value === 1)
+    ) {
       urlParams.delete(key)
-    }
-    else {
+    } else {
       urlParams.set(key, String(value))
     }
   })
@@ -178,6 +196,74 @@ const categories = computed<ReadonlyArray<SearchCategoryOption>>(() => [
   { value: 'article', label: t('search.articles'), icon: 'i-tabler:article' },
 ])
 
+// 游客态即去个性化搜索：请求仍经 WBI 签名，只省略登录 Cookie。
+const identityOptions = computed<{ label: string; value: boolean }[]>(() => [
+  { label: t('search.identity_login'), value: false },
+  { label: t('search.identity_guest'), value: true },
+])
+
+// 分类标签栏右键快捷菜单直接读写原设置字段。
+const quickSettingsMenuRef = ref<InstanceType<typeof QuickSettingsMenu> | null>(null)
+const searchResultsQuickSettingsItems = computed((): QuickSettingsMenuItem[] => {
+  const paginationModes = [
+    {
+      value: 'scroll' as const,
+      labelKey: 'settings.search_results_pagination_mode_opt.scroll',
+      icon: 'i-tabler-circle-arrow-down',
+    },
+    {
+      value: 'pagination' as const,
+      labelKey: 'settings.search_results_pagination_mode_opt.pagination',
+      icon: 'i-tabler-book-2',
+    },
+  ]
+
+  return [
+    ...paginationModes.map(({ value, labelKey, icon }, index) => ({
+      key: `pagination-mode-${value}`,
+      label: t(labelKey),
+      icon,
+      type: 'radio' as const,
+      checked: settings.value.searchResultsPaginationMode === value,
+      group: index === 0 ? t('settings.search_results_pagination_mode') : undefined,
+      select: () => {
+        settings.value.searchResultsPaginationMode = value
+      },
+    })),
+    ...identityOptions.value.map((option, index) => ({
+      key: `identity-${option.value ? 'guest' : 'login'}`,
+      label: option.label,
+      icon: option.value ? 'i-tabler-spy' : 'i-tabler-user',
+      type: 'radio' as const,
+      checked: settings.value.depersonalizeSearchResults === option.value,
+      divider: index === 0,
+      group: index === 0 ? t('search.identity_switcher') : undefined,
+      select: () => {
+        settings.value.depersonalizeSearchResults = option.value
+      },
+    })),
+    {
+      key: 'identity-switcher',
+      label: t('settings.show_search_identity_switcher'),
+      icon: 'i-tabler-user-shield',
+      checked: settings.value.showSearchIdentitySwitcher,
+      divider: true,
+      select: () => {
+        settings.value.showSearchIdentitySwitcher = !settings.value.showSearchIdentitySwitcher
+      },
+    },
+    {
+      key: 'video-preview',
+      label: t('quick_settings.video_preview'),
+      icon: 'i-tabler-player-play',
+      checked: settings.value.enableVideoPreview,
+      select: () => {
+        settings.value.enableVideoPreview = !settings.value.enableVideoPreview
+      },
+    },
+  ]
+})
+
 // TODO: 需要从各个 Page 组件获取实际的 counts
 // 暂时使用空对象
 const categoryCounts = ref<Record<SearchCategory, number>>({
@@ -225,44 +311,51 @@ useEventListener(window, 'popstate', handleUrlChange)
 useEventListener(window, 'pushstate', handleUrlChange)
 
 // 监听关键词变化
-watch(() => keyword.value, async (newKeyword, oldKeyword) => {
-  const normalizedNew = (newKeyword || '').trim()
-  const normalizedOld = (oldKeyword || '').trim()
+watch(
+  () => keyword.value,
+  async (newKeyword, oldKeyword) => {
+    const normalizedNew = (newKeyword || '').trim()
+    const normalizedOld = (oldKeyword || '').trim()
 
-  if (!normalizedNew)
-    return
+    if (!normalizedNew) return
 
-  if (normalizedNew === normalizedOld && newKeyword === oldKeyword)
-    return
+    if (normalizedNew === normalizedOld && newKeyword === oldKeyword) return
 
-  handleUrlChange()
-})
+    handleUrlChange()
+  },
+)
 
 // 同步搜索关键词到 topBar
-watch(normalizedKeyword, (value) => {
-  topBarSearchKeyword.value = value
-}, { immediate: true })
+watch(
+  normalizedKeyword,
+  (value) => {
+    topBarSearchKeyword.value = value
+  },
+  { immediate: true },
+)
 
 // 监听用户筛选条件变化
-watch([currentUserOrder, currentUserType], () => {
-  if (!normalizedKeyword.value)
-    return
+watch(
+  [currentUserOrder, currentUserType],
+  () => {
+    if (!normalizedKeyword.value) return
 
-  // 筛选条件变化时重置页码
-  currentPage.value = 1
+    // 筛选条件变化时重置页码
+    currentPage.value = 1
 
-  // 更新URL参数（筛选条件变化时回到第一页）
-  updateUrlParams({
-    user_order: currentUserOrder.value,
-    user_type: currentUserType.value,
-    pn: 1,
-  })
-}, { deep: false })
+    // 更新URL参数（筛选条件变化时回到第一页）
+    updateUrlParams({
+      user_order: currentUserOrder.value,
+      user_type: currentUserType.value,
+      pn: 1,
+    })
+  },
+  { deep: false },
+)
 
 // 监听直播子分类变化
 watch(currentLiveSubCategory, () => {
-  if (!normalizedKeyword.value)
-    return
+  if (!normalizedKeyword.value) return
 
   // 筛选条件变化时重置页码
   currentPage.value = 1
@@ -276,8 +369,7 @@ watch(currentLiveSubCategory, () => {
 
 // 监听直播间排序变化
 watch(currentLiveRoomOrder, () => {
-  if (!normalizedKeyword.value)
-    return
+  if (!normalizedKeyword.value) return
 
   // 筛选条件变化时重置页码
   currentPage.value = 1
@@ -291,8 +383,7 @@ watch(currentLiveRoomOrder, () => {
 
 // 监听主播排序变化
 watch(currentLiveUserOrder, () => {
-  if (!normalizedKeyword.value)
-    return
+  if (!normalizedKeyword.value) return
 
   // 筛选条件变化时重置页码
   currentPage.value = 1
@@ -305,8 +396,7 @@ watch(currentLiveUserOrder, () => {
 })
 
 function switchCategory(category: SearchCategory) {
-  if (currentCategory.value === category)
-    return
+  if (currentCategory.value === category) return
 
   currentCategory.value = category
 
@@ -337,12 +427,10 @@ function switchCategory(category: SearchCategory) {
 
 function initPageAction() {
   handleReachBottom.value = () => {
-    if (!normalizedKeyword.value)
-      return
+    if (!normalizedKeyword.value) return
 
     // 翻页模式下不触发滚动加载
-    if (settings.value.searchResultsPaginationMode === 'pagination')
-      return
+    if (settings.value.searchResultsPaginationMode === 'pagination') return
 
     if (searchResultsPanelRef.value?.handleReachBottom) {
       searchResultsPanelRef.value.handleReachBottom()
@@ -354,10 +442,9 @@ function initPageAction() {
     const urlParams = new URLSearchParams(window.location.search)
     const keyword = urlParams.get('keyword')
     if (keyword) {
-      // 触发 pushstate 事件通知组件重新加载
-      window.dispatchEvent(new Event('pushstate'))
-    }
-    else {
+      // 触发已提交的 pushstate 事件通知组件重新加载
+      dispatchCommittedPushStateEvent()
+    } else {
       window.location.reload()
     }
   }
@@ -381,7 +468,36 @@ onMounted(() => {
       :current-category="currentCategory"
       :category-counts="categoryCounts"
       @select="switchCategory"
-    />
+      @contextmenu="quickSettingsMenuRef?.open($event)"
+    >
+      <template v-if="settings.showSearchIdentitySwitcher" #actions>
+        <div
+          class="bew-segment-control bew-segment-control--surface"
+          :class="{
+            'bew-segment-control--solid': !settings.enableFrostedGlass,
+          }"
+          role="group"
+          :aria-label="$t('search.identity_switcher')"
+          data-layout-settings-menu="BewlyPages"
+          data-layout-settings-page="search"
+          data-layout-settings-title-key="settings.show_search_identity_switcher"
+        >
+          <SegmentIndicator :active-key="settings.depersonalizeSearchResults" />
+          <button
+            v-for="option in identityOptions"
+            :key="String(option.value)"
+            type="button"
+            class="bew-segment-control__item"
+            data-segment-item
+            :data-active="settings.depersonalizeSearchResults === option.value ? 'true' : undefined"
+            :aria-pressed="settings.depersonalizeSearchResults === option.value"
+            @click="settings.depersonalizeSearchResults = option.value"
+          >
+            {{ option.label }}
+          </button>
+        </div>
+      </template>
+    </SearchCategoryTabs>
 
     <SearchVideoFilters
       v-if="currentCategory === 'video' || currentCategory === 'all'"
@@ -408,7 +524,9 @@ onMounted(() => {
       v-model:sub-category="currentLiveSubCategory"
     />
 
+    <!-- 切换登录 / 游客身份后重建结果页，按新身份重新请求 -->
     <SearchResultsPanel
+      :key="settings.depersonalizeSearchResults ? 'guest' : 'login'"
       ref="searchResultsPanelRef"
       :current-category="currentCategory"
       :keyword="normalizedKeyword"
@@ -417,6 +535,15 @@ onMounted(() => {
       :live-filters="liveFilters"
       :initial-page="currentPage"
       @update-page="(page: number) => updateUrlParams({ pn: page })"
+    />
+    <QuickSettingsMenu
+      ref="quickSettingsMenuRef"
+      :items="searchResultsQuickSettingsItems"
+      :settings-target="{
+        menu: 'BewlyPages',
+        secondaryPage: 'search',
+        targetTitleKey: 'settings.group_search_results',
+      }"
     />
   </div>
 </template>

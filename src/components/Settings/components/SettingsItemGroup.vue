@@ -1,27 +1,46 @@
 <script setup lang="ts">
-defineProps<{
+import { useSettingsSearchNode } from '../composables/useSettingsSearchFilter'
+
+const props = defineProps<{
   title?: string
   desc?: string
   warningDesc?: boolean
   icon?: string
 }>()
+
+const { visible, selfMatch } = useSettingsSearchNode(() => props.title)
 </script>
 
 <template>
-  <div class="b-settings-item-group" :data-settings-title="title">
-    <template v-if="title || desc">
-      <p class="group-title" text="$bew-text-1">
-        <i v-if="icon" :class="icon" />
-        {{ title }}
-      </p>
-      <p v-if="desc" class="group-desc" text="$bew-text-2" :class="{ 'warning-desc': warningDesc }">
-        {{ desc }}
-      </p>
+  <div
+    v-show="visible"
+    class="b-settings-item-group"
+    :class="{ 'settings-search-match': selfMatch }"
+    :data-settings-title="title"
+  >
+    <template v-if="title || desc || $slots.action">
+      <div class="group-heading">
+        <div class="group-heading-main">
+          <p v-if="title" class="group-title" text="$bew-text-1">
+            <i v-if="icon" :class="icon" aria-hidden="true" />
+            {{ title }}
+          </p>
+          <p v-if="desc" class="group-desc" :class="{ 'bew-warning-text': warningDesc }">
+            {{ desc }}
+          </p>
+        </div>
+        <div v-if="$slots.action" class="group-heading-action">
+          <slot name="action" />
+        </div>
+      </div>
     </template>
 
     <main
-      style="box-shadow: var(--bew-shadow-edge-glow-1), var(--bew-shadow-1);"
-      mt-2 px-4 mx--4 rounded="$bew-radius"
+      style="box-shadow: var(--bew-shadow-edge-glow-1), var(--bew-shadow-1)"
+      mt-2
+      px-4
+      mx--4
+      rounded="$bew-radius"
       bg="$bew-fill-alt"
       shadow="$bew-shadow-edge-glow-1"
     >
@@ -32,16 +51,47 @@ defineProps<{
 
 <style lang="scss" scoped>
 .b-settings-item-group + .b-settings-item-group {
-  --uno: "mt-6";
+  --uno: 'mt-6';
+}
+
+// Sortable 逐帧用 transform 跟随指针，预览不能继承设置项的悬浮位移动画。
+.b-settings-item-group :deep(.sortable-fallback) {
+  transition: none;
+}
+
+.b-settings-item-group :deep(.sortable-ghost) {
+  opacity: 0.35;
+}
+
+.group-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--bew-space-4);
+  width: 100%;
+  min-width: 0;
+}
+
+.group-heading-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.group-heading-action {
+  flex-shrink: 0;
 }
 
 .group-title {
-  display: inline-flex;
+  display: flex;
   align-items: center;
   gap: var(--bew-space-2);
-  font-size: var(--bew-font-size-body);
-  font-weight: var(--bew-font-weight-bold);
-  line-height: var(--bew-line-height-body);
+  font-size: var(--bew-font-size-title);
+  font-weight: var(--bew-font-weight-semibold);
+  line-height: var(--bew-line-height-title);
+}
+
+.group-title + .group-desc {
+  margin-top: var(--bew-space-1);
 }
 
 .group-desc {
@@ -50,11 +100,14 @@ defineProps<{
 }
 
 .group-title > i {
+  flex-shrink: 0;
+  width: var(--bew-icon-size-md);
+  height: var(--bew-icon-size-md);
   color: var(--bew-theme-color);
   font-size: var(--bew-icon-size-md);
 }
 
-.warning-desc {
-  color: var(--bew-warning-color);
+.group-desc:not(.bew-warning-text) {
+  color: var(--bew-text-2);
 }
 </style>

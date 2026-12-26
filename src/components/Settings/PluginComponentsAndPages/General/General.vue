@@ -1,14 +1,14 @@
 <script lang="ts" setup>
 import { useI18n } from 'vue-i18n'
 
-import Radio from '~/components/Radio.vue'
 import Select from '~/components/Select.vue'
 import { settings } from '~/logic'
 
 import SettingsItem from '../../components/SettingsItem.vue'
 import SettingsItemGroup from '../../components/SettingsItemGroup.vue'
 import SettingsSectionHeading from '../../components/SettingsSectionHeading.vue'
-import LinkOpening from '../../Navigation/LinkOpening.vue'
+import SettingsSwitch from '../../components/SettingsSwitch.vue'
+import ModuleSettings from './ModuleSettings.vue'
 
 const { t, locale } = useI18n()
 
@@ -33,9 +33,12 @@ const langOptions = computed(() => {
   ]
 })
 
-watch(() => settings.value.language, (newValue) => {
-  locale.value = newValue
-})
+watch(
+  () => settings.value.language,
+  (newValue) => {
+    locale.value = newValue
+  },
+)
 </script>
 
 <template>
@@ -48,40 +51,25 @@ watch(() => settings.value.language, (newValue) => {
 
     <SettingsItemGroup :title="$t('settings.group_language')">
       <SettingsItem :title="$t('settings.select_language')" right-width="auto">
-        <Select
-          v-model="settings.language"
-          :options="langOptions"
-          w="160px"
-        />
+        <Select v-model="settings.language" :options="langOptions" w="160px" />
       </SettingsItem>
     </SettingsItemGroup>
 
-    <SettingsItemGroup :title="$t('settings.group_interaction_layout')">
-      <SettingsItem :title="$t('settings.touch_screen_optimization')" :desc="$t('settings.touch_screen_optimization_desc')" right-width="auto">
-        <Radio v-model="settings.touchScreenOptimization" />
-      </SettingsItem>
-
-      <SettingsItem :title="$t('settings.enable_grid_layout_switcher')" right-width="auto">
-        <Radio v-model="settings.enableGridLayoutSwitcher" />
-      </SettingsItem>
-
-      <SettingsItem :title="$t('settings.enable_horizontal_scrolling')" :desc="$t('settings.enable_horizontal_scrolling_desc')" right-width="auto">
-        <Radio v-model="settings.enableHorizontalScrolling" />
-      </SettingsItem>
+    <SettingsItemGroup :title="$t('settings.group_interaction')">
+      <SettingsSwitch
+        :title="$t('settings.touch_screen_optimization')"
+        :desc="$t('settings.touch_screen_optimization_desc')"
+        v-model="settings.touchScreenOptimization"
+      />
+      <SettingsSwitch
+        :title="$t('settings.enable_quick_settings_menu')"
+        :desc="$t('settings.enable_quick_settings_menu_desc')"
+        v-model="settings.enableQuickSettingsMenu"
+      />
     </SettingsItemGroup>
 
-    <LinkOpening />
-
-    <SettingsItemGroup :title="$t('settings.group_drawer_behavior')">
-      <SettingsItem :title="$t('settings.close_drawer_without_pressing_esc_again')" right-width="auto">
-        <template #title>
-          <div v-html="$t('settings.close_drawer_without_pressing_esc_again')" />
-        </template>
-        <Radio v-model="settings.closeDrawerWithoutPressingEscAgain" />
-      </SettingsItem>
-    </SettingsItemGroup>
+    <ModuleSettings />
   </div>
 </template>
 
-<style lang="scss" scoped>
-</style>
+<style lang="scss" scoped></style>

@@ -2,11 +2,15 @@ import fs from 'fs-extra'
 import type { Manifest } from 'webextension-polyfill'
 
 import type PkgType from '../package.json'
-import { isDev, isFirefox, isSafari, port, r } from '../scripts/utils'
-import { CONTENT_SCRIPT_EXCLUDE_MATCHES, CONTENT_SCRIPT_MATCHES } from './constants/contentScript'
+import { isDev, isFirefox, isSafari, r } from '../scripts/utils.ts'
+import {
+  CONTENT_SCRIPT_EXCLUDE_MATCHES,
+  CONTENT_SCRIPT_MATCHES,
+  CREATIVE_CENTER_NAV_IFRAME_MATCHES,
+} from './constants/contentScript.ts'
 
 export async function getManifest() {
-  const pkg = await fs.readJSON(r('package.json')) as typeof PkgType
+  const pkg = (await fs.readJSON(r('package.json'))) as typeof PkgType
 
   // update this file to update this manifest.json
   // can also be conditional based on your need
@@ -16,20 +20,21 @@ export async function getManifest() {
     version: pkg.version,
     description: pkg.description,
     homepage_url: pkg.homepage,
-    // action: {
-    //   default_icon: './assets/icon-512.png',
-    //   default_popup: './dist/popup/index.html',
-    // },
-    // options_ui: {
-    //   page: './dist/options/index.html',
-    //   open_in_tab: true,
-    // },
+    action: {
+      default_title: pkg.displayName,
+      default_icon: 'assets/icon-512.png',
+    },
+    options_ui: {
+      page: 'dist/options/index.html',
+      open_in_tab: true,
+    },
 
     // Setting `persistent` to true in Manifest V3 results in an error in Firefox
     // https://developer.mozilla.org/en-US/docs/Mozilla/Add-ons/WebExtensions/manifest.json/background
-    background: (isFirefox || isSafari)
-      ? { scripts: ['./dist/background/index.js'], persistent: isFirefox ? undefined : false }
-      : { service_worker: './dist/background/index.js', type: 'module' },
+    background:
+      isFirefox || isSafari
+        ? { scripts: ['./dist/background/index.js'], persistent: isFirefox ? undefined : false }
+        : { service_worker: './dist/background/index.js', type: 'module' },
 
     icons: {
       16: 'assets/icon-512.png',
@@ -41,14 +46,9 @@ export async function getManifest() {
       'declarativeNetRequest',
       'cookies',
       ...(!isSafari ? ['scripting'] : []),
-      ...isFirefox
-        ? ['webRequest', 'webRequestBlocking']
-        : [],
+      ...(isFirefox ? ['webRequest', 'webRequestBlocking'] : []),
     ],
-    host_permissions: [
-      '*://*.bilibili.com/*',
-      '*://*.hdslb.com/*',
-    ],
+    host_permissions: ['*://*.bilibili.com/*', '*://*.hdslb.com/*'],
     // IframePage and IframeDrawer embed supported Bilibili pages and rely on the
     // content scripts for styling, layout synchronization, and interactions.
     // Blank frames are not supported pages, so match_about_blank is intentionally omitted.
@@ -57,7 +57,6 @@ export async function getManifest() {
         matches: [...CONTENT_SCRIPT_MATCHES],
         exclude_matches: [...CONTENT_SCRIPT_EXCLUDE_MATCHES],
         js: ['./dist/contentScripts/pageLoading.js', './dist/contentScripts/index.global.js'],
-        css: ['./dist/contentScripts/style.css'],
         run_at: 'document_start',
         all_frames: true,
       },
@@ -69,26 +68,23 @@ export async function getManifest() {
         all_frames: true,
         world: 'MAIN',
       },
+      {
+        matches: [...CREATIVE_CENTER_NAV_IFRAME_MATCHES],
+        js: ['./dist/contentScripts/index.global.js'],
+        run_at: 'document_start',
+        all_frames: true,
+      },
     ],
     web_accessible_resources: [
       {
-        resources: [
-          'assets/*',
-        ],
+        resources: ['assets/*', 'dist/contentScripts/*.js', 'dist/chunks/*.js'],
         matches: [...CONTENT_SCRIPT_MATCHES],
       },
     ],
-    content_security_policy: isFirefox
-      ? {
-          extension_pages: 'script-src \'self\'; object-src \'self\'',
-        }
-      : {
-          extension_pages: isDev
-          // this is required on dev for Vite script to load
-            ? `script-src 'self' http://localhost:${port}; object-src 'self' http://localhost:${port}`
-            : 'script-src \'self\'; object-src \'self\'',
-        },
-    ...isFirefox
+    content_security_policy: {
+      extension_pages: "script-src 'self'; object-src 'self'",
+    },
+    ...(isFirefox
       ? {}
       : {
           declarative_net_request: {
@@ -100,11 +96,12 @@ export async function getManifest() {
               },
             ],
           },
-        },
+        }),
   }
 
-  if (isDev)
-    manifest.permissions?.push('webNavigation')
+  if (!isSafari) manifest.optional_permissions = ['downloads']
+
+  if (isDev) manifest.permissions?.push('webNavigation')
 
   if (isFirefox) {
     manifest.browser_specific_settings = {

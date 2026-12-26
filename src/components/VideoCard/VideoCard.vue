@@ -1,10 +1,10 @@
 <script lang="ts" setup>
-import { computed, ref, watchEffect } from 'vue'
+import { computed, ref, useTemplateRef, watchEffect } from 'vue'
 
 import { useBewlyApp } from '~/composables/useAppProvider'
 import { useUserRelationScope } from '~/composables/useUserRelationScope'
 import { useVideoCardSharedStyles } from '~/composables/useVideoCardSharedStyles'
-import { settings } from '~/logic'
+import { hasVisibleVideoCardMenuAction, settings } from '~/logic'
 import type { VideoCardLayoutSetting } from '~/logic/storage'
 import { calcCurrentTime, numFormatter } from '~/utils/dataFormatter'
 import { recordVideoVisit } from '~/utils/videoVisitHistory'
@@ -12,7 +12,7 @@ import { recordVideoVisit } from '~/utils/videoVisitHistory'
 import VideoCardCover from './components/VideoCardCover.vue'
 import VideoCardInfo from './components/VideoCardInfo.vue'
 import { useVideoCardLogic } from './composables/useVideoCardLogic'
-import type { Video, VideoCardState } from './types'
+import type { Video, VideoCardRemovedState, VideoCardState } from './types'
 import VideoCardContextMenu from './VideoCardContextMenu/VideoCardContextMenu.vue'
 
 const props = withDefaults(defineProps<Props>(), {
@@ -20,6 +20,7 @@ const props = withDefaults(defineProps<Props>(), {
   type: 'common',
   moreBtn: true,
   disableContentVisibility: false,
+  manageRelationScope: true,
 })
 
 interface Props {
@@ -33,6 +34,8 @@ interface Props {
   hideAuthor?: boolean
   hideWatchedBadge?: boolean
   disableContentVisibility?: boolean
+  /** 在 VideoCardGrid 内由网格按停稳窗口批量托管关注关系，跳过单卡同步注册。 */
+  manageRelationScope?: boolean
   isFollowingPage?: boolean
   customClickHandler?: (event: MouseEvent) => void
   primaryClickObserver?: (event: MouseEvent) => void
@@ -42,6 +45,8 @@ interface Props {
   draggable?: boolean
   dragStartHandler?: (event: DragEvent) => void
   dragEndHandler?: (event: DragEvent) => void
+  /** 页面持有的移除状态（取消稍后再看/取消收藏的遮罩与还原），与卡片自身的不感兴趣移除共用遮罩 */
+  removedState?: VideoCardRemovedState
 }
 
 const layout = computed((): VideoCardLayoutSetting => {
@@ -49,36 +54,49 @@ const layout = computed((): VideoCardLayoutSetting => {
   return layoutSetting === 'old' ? 'old' : 'modern'
 })
 
-const showMoreButton = computed(() =>
-  props.moreBtn
-  && settings.value.showVideoCardMoreButton
-  && settings.value.videoCardContextMenuConfig.some(item => item.visible),
+const showMoreButton = computed(
+  () =>
+    props.moreBtn &&
+    settings.value.showVideoCardMoreButton &&
+    hasVisibleVideoCardMenuAction(settings.value.videoCardContextMenuConfig),
 )
 
-// 包括接口自带关注状态的卡片，保留同屏关注操作的共享结果。
-useUserRelationScope(() => {
-  const author = Array.isArray(props.video?.author) ? props.video.author[0] : props.video?.author
-  return showMoreButton.value && author?.mid ? [author.mid] : []
-})
+// 独立使用 VideoCard 时保留单卡关系范围登记；在 VideoCardGrid 内由网格批量托管，避免每卡同步注册。
+if (props.manageRelationScope) {
+  useUserRelationScope(() => {
+    const author = Array.isArray(props.video?.author) ? props.video.author[0] : props.video?.author
+    return showMoreButton.value && author?.mid ? [author.mid] : []
+  })
+}
 
 // 数据现在在转换阶段已经完成 HTML 解码，直接使用 props
 const logic = useVideoCardLogic(props, props.persistentState)
 // Keep menus, keyboard focus (handled by the grid), and fullscreen previews alive.
-defineExpose({ canRecycle: computed(() => !logic.showVideoOptions.value && !logic.isPreviewFullscreen.value && !logic.isHover.value) })
+defineExpose({
+  canRecycle: computed(
+    () => !logic.showVideoOptions.value && !logic.isPreviewFullscreen.value && !logic.isHover.value,
+  ),
+})
 const { mainAppRef } = useBewlyApp()
+const isRemoved = computed(() => logic.removed.value || Boolean(props.removedState))
+
+function handleUndo() {
+  if (props.removedState) props.removedState.onUndo?.()
+  else logic.handleUndo()
+}
 
 // 使用共享样式（避免每个卡片重复计算）
-const { titleFontSizeClass, titleStyle, authorFontSizeClass, metaFontSizeClass } = useVideoCardSharedStyles()
+const { titleFontSizeClass, titleStyle, authorFontSizeClass, metaFontSizeClass } =
+  useVideoCardSharedStyles()
 
 // Modern layout specific: cover stats calculation
-const statSuffixPattern = /(播放量?|观看|弹幕|点赞|views?|likes?|danmakus?|comments?|回复|人气|转发|分享|[次条人])/gi
+const statSuffixPattern =
+  /(播放量?|观看|弹幕|点赞|views?|likes?|danmakus?|comments?|回复|人气|转发|分享|[次条人])/gi
 const statSeparatorPattern = /[•·]/g
 
 function formatStatValue(count?: number, countStr?: string) {
-  if (typeof count === 'number')
-    return numFormatter(count).trim()
-  if (!countStr)
-    return ''
+  if (typeof count === 'number') return numFormatter(count).trim()
+  if (!countStr) return ''
   const sanitized = countStr
     .replace(statSuffixPattern, '')
     .replace(statSeparatorPattern, '')
@@ -105,7 +123,7 @@ const coverStatValues = computed(() => {
     like: formatStatValue(stats.like, props.video.likeStr),
     duration: props.video.duration
       ? calcCurrentTime(props.video.duration)
-      : props.video.durationStr ?? '',
+      : (props.video.durationStr ?? ''),
   }
 })
 
@@ -132,61 +150,75 @@ const coverStatsVisibility = computed(() => {
 })
 
 const hasCoverStats = computed(() => {
-  if (layout.value === 'old')
-    return false
+  if (layout.value === 'old') return false
 
   const visibility = coverStatsVisibility.value
   const values = coverStatValues.value
 
   return (
-    (visibility.view && values.view)
-    || (visibility.danmaku && values.danmaku)
-    || (visibility.like && values.like)
-    || (visibility.duration && values.duration)
+    (visibility.view && values.view) ||
+    (visibility.danmaku && values.danmaku) ||
+    (visibility.like && values.like) ||
+    (visibility.duration && values.duration)
   )
 })
 
-const shouldHideCoverStats = computed(() =>
-  props.showPreview
-  && settings.value.enableVideoPreview
-  && logic.isHover.value
-  && logic.previewVideoUrl.value
-  && logic.shouldHideOverlayElements.value,
+const shouldHideCoverStats = computed(
+  () =>
+    props.showPreview &&
+    settings.value.enableVideoPreview &&
+    logic.isHover.value &&
+    logic.previewVideoUrl.value &&
+    logic.shouldHideOverlayElements.value,
 )
 
 const previewEnabled = computed(() =>
   Boolean(props.showPreview && settings.value.enableVideoPreview),
 )
 
-const shouldDisableLinkDragging = computed(() =>
-  previewEnabled.value
-  && settings.value.enableVideoPreviewSwipeSeek,
+const shouldDisableLinkDragging = computed(
+  () => previewEnabled.value && settings.value.enableVideoPreviewSwipeSeek,
 )
 
-const hoverPreviewOnCoverOnly = computed(() =>
-  previewEnabled.value && settings.value.onlyCoverVideoPreview,
+const hoverPreviewOnCoverOnly = computed(
+  () => previewEnabled.value && settings.value.onlyCoverVideoPreview,
 )
 
-function handleLinkClick(event: MouseEvent) {
-  if (props.video)
-    recordVideoVisit(props.video)
+function handleLinkActivate(event: MouseEvent) {
+  // 移除遮罩期间卡片不再作为链接响应
+  if (isRemoved.value) {
+    event.preventDefault()
+    return
+  }
+  if (props.video) recordVideoVisit(props.video)
 
   try {
     props.primaryClickObserver?.(event)
-  }
-  catch (error) {
+  } catch (error) {
     console.error('Video card click observer failed:', error)
   }
+}
+
+function handleLinkClick(event: MouseEvent) {
+  if (isRemoved.value) return
+
   const clickHandler = props.customClickHandler || logic.handleClick
   clickHandler(event)
 }
 
+function handleCardMouseEnter(event: MouseEvent) {
+  if (isRemoved.value) return
+
+  logic.handleMouseEnter(event)
+}
+
 const linkEvents = computed(() => ({
+  activate: handleLinkActivate,
   click: handleLinkClick,
   ...(hoverPreviewOnCoverOnly.value
     ? {}
     : {
-        mouseenter: logic.handleMouseEnter,
+        mouseenter: handleCardMouseEnter,
         mouseleave: logic.handelMouseLeave,
       }),
 }))
@@ -194,7 +226,7 @@ const linkEvents = computed(() => ({
 const coverEvents = computed(() =>
   hoverPreviewOnCoverOnly.value
     ? {
-        mouseenter: logic.handleMouseEnter,
+        mouseenter: handleCardMouseEnter,
         mouseleave: logic.handelMouseLeave,
       }
     : {},
@@ -202,15 +234,12 @@ const coverEvents = computed(() =>
 
 const videoTags = computed(() => {
   const video = props.video
-  if (!video)
-    return []
+  if (!video) return []
   const { tag } = video
-  const displayTags = !tag
-    ? []
-    : Array.isArray(tag)
-      ? tag.filter(Boolean)
-      : [tag]
-  return [video.category, ...displayTags, ...(video.searchableTags ?? [])].filter(Boolean) as string[]
+  const displayTags = !tag ? [] : Array.isArray(tag) ? tag.filter(Boolean) : [tag]
+  return [video.category, ...displayTags, ...(video.searchableTags ?? [])].filter(
+    Boolean,
+  ) as string[]
 })
 
 // 插件计算标签 - 使用查找表优化性能
@@ -229,26 +258,23 @@ const DANMAKU_RATIO_THRESHOLDS = [
 ] as const
 
 const pluginComputedTags = computed(() => {
-  if (!props.video)
-    return [] as string[]
+  if (!props.video) return [] as string[]
 
   // 如果关闭插件计算标签，则不再生成这些标签。
-  if (!settings.value.showVideoCardRecommendTag)
-    return [] as string[]
+  if (!settings.value.showVideoCardRecommendTag) return [] as string[]
 
   const tags: string[] = []
   const stats = logic.videoStatNumbers.value
   const viewCount = stats.view ?? 0
 
-  if (viewCount <= 0)
-    return tags
+  if (viewCount <= 0) return tags
 
   if (viewCount >= 10_000) {
     const likeCount = stats.like ?? 0
     const likeRatio = likeCount / viewCount
 
     // 使用查找表快速判断是否高赞
-    const likeThreshold = LIKE_RATIO_THRESHOLDS.find(t => viewCount >= t.view)
+    const likeThreshold = LIKE_RATIO_THRESHOLDS.find((t) => viewCount >= t.view)
     if (likeThreshold && likeRatio >= likeThreshold.ratio) {
       tags.push('高赞')
     }
@@ -257,7 +283,7 @@ const pluginComputedTags = computed(() => {
     const danmakuRatio = danmakuCount / viewCount
 
     // 使用查找表快速判断是否高互动
-    const danmakuThreshold = DANMAKU_RATIO_THRESHOLDS.find(t => viewCount >= t.view)
+    const danmakuThreshold = DANMAKU_RATIO_THRESHOLDS.find((t) => viewCount >= t.view)
     if (danmakuThreshold && danmakuRatio > danmakuThreshold.ratio) {
       tags.push('高互动')
     }
@@ -265,14 +291,12 @@ const pluginComputedTags = computed(() => {
 
   const durationTag = props.video ? getDurationHighlight(props.video) : undefined
 
-  if (durationTag)
-    tags.push(durationTag)
+  if (durationTag) tags.push(durationTag)
 
   // 百万播放标签 - 只有在外部tag没有播放字眼时显示，且优先级最后
   if (viewCount >= 1_000_000) {
-    const hasPlayKeyword = videoTags.value.some(tag => /播放|观看|views?|play/i.test(tag))
-    if (!hasPlayKeyword)
-      tags.push('百万播放')
+    const hasPlayKeyword = videoTags.value.some((tag) => /播放|观看|views?|play/i.test(tag))
+    if (!hasPlayKeyword) tags.push('百万播放')
   }
 
   // 接口标签的显示优先级由信息组件统一处理，这里只提供候选项。
@@ -282,43 +306,39 @@ const pluginComputedTags = computed(() => {
 function getDurationHighlight(video: Video) {
   const durationInSeconds = getDurationInSeconds(video)
 
-  if (!durationInSeconds)
-    return
+  if (!durationInSeconds) return
 
-  if (durationInSeconds >= 40 * 60)
-    return '超长视频'
+  if (durationInSeconds >= 40 * 60) return '超长视频'
 
-  if (durationInSeconds >= 20 * 60)
-    return '长视频'
+  if (durationInSeconds >= 20 * 60) return '长视频'
 }
 
 function getDurationInSeconds(video: Video) {
   const { duration } = video
-  if (typeof duration === 'number' && duration > 0)
-    return duration
+  if (typeof duration === 'number' && duration > 0) return duration
 
   return parseDurationStr(video.durationStr)
 }
 
 function parseDurationStr(durationStr?: string) {
-  if (!durationStr)
-    return
+  if (!durationStr) return
 
-  const parts = durationStr.split(':').map(part => Number(part))
-  if (parts.some(part => Number.isNaN(part)))
-    return
+  const parts = durationStr.split(':').map((part) => Number(part))
+  if (parts.some((part) => Number.isNaN(part))) return
 
   let seconds = 0
-  for (const value of parts)
-    seconds = seconds * 60 + value
+  for (const value of parts) seconds = seconds * 60 + value
 
   return seconds
 }
 
 const coverImageUrl = computed(() =>
-  props.video ? `${logic.removeHttpFromUrl(props.video.cover)}@672w_378h_1c_!web-home-common-cover` : '',
+  props.video
+    ? `${logic.removeHttpFromUrl(props.video.cover)}@672w_378h_1c_!web-home-common-cover`
+    : '',
 )
 
+const coverRef = useTemplateRef('coverRef')
 const infoComponentRef = ref()
 
 // Cover 骨架屏状态：只依赖数据骨架屏，让图片能立即开始加载
@@ -340,7 +360,7 @@ provide('getVideoType', () => props.type!)
 
 <template>
   <div
-    :ref="(el) => logic.cardRootRef.value = el as HTMLElement"
+    :ref="(el) => (logic.cardRootRef.value = el as HTMLElement)"
     class="video-card-container"
     :data-layout-edit-target="skeleton ? undefined : 'video-card'"
     :data-layout-settings-menu="skeleton ? undefined : 'BewlyComponents'"
@@ -349,32 +369,44 @@ provide('getVideoType', () => props.type!)
     rounded="$bew-card-radius"
     :class="[
       layout !== 'old' ? 'mb-3' : 'mb-4',
-      skeleton ? 'video-card-container--skeleton' : 'video-card-container--interactive',
-      disableContentVisibility ? 'video-card-container--layout-stable' : '',
+      {
+        'video-card-container--skeleton': skeleton,
+        'video-card-container--interactive': !skeleton && !isRemoved,
+        'video-card-container--layout-stable': disableContentVisibility,
+      },
     ]"
-    :style="disableContentVisibility
-      ? { contentVisibility: 'visible', containIntrinsicSize: 'none' }
-      : undefined"
-    :draggable="draggable"
-    @dragstart="dragStartHandler"
+    :style="
+      disableContentVisibility
+        ? { contentVisibility: 'visible', containIntrinsicSize: 'none' }
+        : undefined
+    "
+    :draggable="draggable && !isRemoved"
+    @dragstart="draggable && !isRemoved && dragStartHandler?.($event)"
     @dragend="dragEndHandler"
   >
-    <div
-      class="video-card group"
-      w="full"
-      rounded="$bew-card-radius"
-    >
+    <div class="video-card group" w="full" rounded="$bew-card-radius">
       <component
         :is="coverSkeleton ? 'div' : 'ALink'"
+        :class="{ 'bew-cover-action-focus-host': !coverSkeleton }"
         :style="{ display: horizontal ? 'flex' : 'block', gap: horizontal ? '1.5rem' : '0' }"
-        v-bind="coverSkeleton ? {} : {
-          href: logic.videoUrl.value,
-          type: 'videoCard',
-          customClickEvent: Boolean(props.customClickHandler) || settings.videoCardLinkOpenMode === 'drawer' || settings.videoCardLinkOpenMode === 'background',
-          customClickEventIncludesModifiers: Boolean(props.customClickHandler),
-          disableDragging: shouldDisableLinkDragging || draggable,
-        }"
+        v-bind="
+          coverSkeleton
+            ? {}
+            : {
+                href: logic.videoUrl.value,
+                type: 'videoCard',
+                disabled: isRemoved,
+                customClickEvent:
+                  Boolean(props.customClickHandler) ||
+                  settings.videoCardLinkOpenMode === 'drawer' ||
+                  settings.videoCardLinkOpenMode === 'dialog' ||
+                  settings.videoCardLinkOpenMode === 'background',
+                customClickEventIncludesModifiers: Boolean(props.customClickHandler),
+                disableDragging: shouldDisableLinkDragging || draggable,
+              }
+        "
         v-on="coverSkeleton ? {} : linkEvents"
+        @focus="coverRef?.activateCoverOverlay()"
       >
         <!-- Cover -->
         <div
@@ -383,17 +415,21 @@ provide('getVideoType', () => props.type!)
           v-on="coverSkeleton ? {} : coverEvents"
         >
           <VideoCardCover
+            ref="coverRef"
+            v-model:preview-time="logic.videoCurrentTime.value"
             :skeleton="coverSkeleton"
             :video="props.video"
             :layout="layout"
             :horizontal="horizontal"
-            :removed="logic.removed.value"
+            :removed="isRemoved"
+            :removed-message="props.removedState?.message"
+            :removed-pending="props.removedState?.pending"
+            :removed-dismissable="Boolean(props.removedState?.onDismiss)"
             :is-hover="logic.isHover.value"
             :should-hide-overlay-elements="Boolean(logic.shouldHideOverlayElements.value)"
             :preview-video-url="logic.previewVideoUrl.value || ''"
-            :video-element="logic.videoElement.value || null"
-            :is-in-watch-later="logic.isInWatchLater.value"
-            :show-watcher-later="showWatcherLater && settings.showVideoCardWatchLater"
+            :preview-video-backup-urls="logic.previewVideoBackupUrls.value"
+            :show-watcher-later="showWatcherLater"
             :cover-top-left-always-visible="coverTopLeftAlwaysVisible"
             :cover-top-right-always-visible="coverTopRightAlwaysVisible"
             :cover-image-url="coverImageUrl"
@@ -401,15 +437,18 @@ provide('getVideoType', () => props.type!)
             :cover-stats-visibility="coverStatsVisibility"
             :has-cover-stats="Boolean(hasCoverStats)"
             :should-hide-cover-stats="Boolean(shouldHideCoverStats)"
-            :show-local-watch-progress="!hideWatchedBadge && settings.showVideoWatchedBadge && !props.video?.roomid"
-            @toggle-watch-later="logic.toggleWatchLater"
-            @undo="logic.handleUndo"
+            :show-local-watch-progress="
+              !hideWatchedBadge && settings.showVideoWatchedBadge && !props.video?.roomid
+            "
+            @undo="handleUndo"
+            @dismiss-removed="props.removedState?.onDismiss?.()"
             @preview-fullscreen-change="logic.handlePreviewFullscreenChange"
+            @preview-failed="logic.handlePreviewLoadFailed"
           >
-            <template #coverTopLeft>
+            <template v-if="$slots.coverTopLeft" #coverTopLeft>
               <slot name="coverTopLeft" />
             </template>
-            <template #coverTopRight>
+            <template v-if="$slots.coverTopRight" #coverTopRight>
               <slot name="coverTopRight" />
             </template>
           </VideoCardCover>
@@ -417,7 +456,7 @@ provide('getVideoType', () => props.type!)
 
         <!-- Other Information -->
         <VideoCardInfo
-          v-if="!logic.removed.value"
+          v-if="!isRemoved"
           ref="infoComponentRef"
           :class="{ 'horizontal-card-info': horizontal }"
           :skeleton="infoSkeleton"
@@ -434,22 +473,16 @@ provide('getVideoType', () => props.type!)
           :plugin-computed-tags="pluginComputedTags"
           :hide-author="hideAuthor"
           :hide-watched-badge="hideWatchedBadge"
+          :compact-meta="props.type === 'appRcmd' && settings.appRecommendationColumn === 'double'"
           @more-btn-click="logic.handleMoreBtnClick"
         />
         <!-- Keep the configured cover/info ratio after horizontal cards are removed. -->
-        <div
-          v-else-if="horizontal"
-          class="horizontal-card-info"
-          aria-hidden="true"
-        />
+        <div v-else-if="horizontal" class="horizontal-card-info" aria-hidden="true" />
       </component>
     </div>
 
     <!-- More menu -->
-    <Teleport
-      v-if="logic.showVideoOptions.value && props.video && showMoreButton"
-      :to="mainAppRef"
-    >
+    <Teleport v-if="logic.showVideoOptions.value && props.video && showMoreButton" :to="mainAppRef">
       <VideoCardContextMenu
         :video="{
           ...props.video,
@@ -530,7 +563,7 @@ provide('getVideoType', () => props.type!)
 }
 
 .horizontal-card-cover {
-  --uno: "w-full aspect-video";
+  --uno: 'w-full aspect-video';
   flex: var(--video-card-cover-flex, 50) 1 0;
   min-width: 0;
 }
@@ -541,7 +574,7 @@ provide('getVideoType', () => props.type!)
 }
 
 .vertical-card-cover {
-  --uno: "w-full";
+  --uno: 'w-full';
 }
 
 .bew-title-auto {
@@ -561,7 +594,6 @@ provide('getVideoType', () => props.type!)
 :deep(.video-card-stats) {
   --video-card-stats-font-size: var(--bew-font-size-control);
   --video-card-stats-line-height: var(--bew-line-height-control);
-  --video-card-stats-overlay-scale: 1.4;
   --video-card-stats-icon-size: 0.825rem;
 }
 </style>

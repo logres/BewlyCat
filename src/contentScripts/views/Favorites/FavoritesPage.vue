@@ -5,10 +5,10 @@ import { useToast } from 'vue-toastification'
 
 import ArticleCard from '~/components/ArticleCard/ArticleCard.vue'
 import type { ContextMenuOption } from '~/components/ContextMenu.vue'
-import LiquidSegmentIndicator from '~/components/LiquidSegmentIndicator.vue'
 import Radio from '~/components/Radio.vue'
+import SegmentIndicator from '~/components/SegmentIndicator.vue'
 import type { FavoriteResource } from '~/components/TopBar/types'
-import type { Video } from '~/components/VideoCard/types'
+import type { Video, VideoCardRemovedState } from '~/components/VideoCard/types'
 import VideoCardGrid from '~/components/VideoCardGrid.vue'
 import { useBewlyApp } from '~/composables/useAppProvider'
 import { useConfirmDialog } from '~/composables/useConfirmDialog'
@@ -16,9 +16,16 @@ import { settings } from '~/logic'
 import type { FavoriteArticle, FavoriteArticlesResult } from '~/models/article/favorite'
 import type { FavoritesResult, Media as FavoriteItem } from '~/models/video/favorite'
 import type { FavoritesCategoryResult, List as CategoryItem } from '~/models/video/favoriteCategory'
-import type { CollectedFavoriteSeason, CollectedFavoriteSeasonsResult, FavoriteSeasonMedia } from '~/models/video/favoriteSeason'
+import type {
+  CollectedFavoriteSeason,
+  CollectedFavoriteSeasonsResult,
+  FavoriteSeasonMedia,
+} from '~/models/video/favoriteSeason'
 import { useTopBarStore } from '~/stores/topBarStore'
 import api from '~/utils/api'
+import { localizeBilibiliUrl } from '~/utils/bilibiliLocale'
+import { isValidUnixTimestamp } from '~/utils/dataFormatter'
+import { rememberDefaultFavoriteFolderId } from '~/utils/favoriteFolderUrl'
 import {
   FAVORITE_SEASON_PAGE_SIZE,
   fetchFavoriteSeasonPage,
@@ -38,8 +45,8 @@ type SidebarManageSection = 'folder' | 'season'
 
 const favoriteCategories = reactive<CategoryItem[]>([])
 const collectedFavoriteSeasons = reactive<CollectedFavoriteSeason[]>([])
-const favoriteResources = reactive<FavoriteItem[]>([])
-const favoriteArticles = reactive<FavoriteArticle[]>([])
+const favoriteResources = shallowRef<FavoriteItem[]>([])
+const favoriteArticles = shallowRef<FavoriteArticle[]>([])
 
 const favoriteView = ref<FavoriteView>('video')
 const selectedCategory = ref<CategoryItem>()
@@ -54,7 +61,7 @@ const topBarStore = useTopBarStore()
 const isLoading = ref<boolean>(false)
 const isFullPageLoading = ref<boolean>(true)
 const noMoreContent = ref<boolean>(false)
-const loadedSeasonMedias = ref<FavoriteSeasonMedia[]>([])
+const loadedSeasonMedias = shallowRef<FavoriteSeasonMedia[]>([])
 const loadedSeasonComplete = ref<boolean>(false)
 const isResolvingSeasonPlayAll = ref<boolean>(false)
 /** 图文收藏总数：官方 polymer 接口无 total，仅在 has_more=false 时等于已加载条数 */
@@ -64,6 +71,12 @@ const articleFavoriteOffset = ref<string>('')
 const isBatchManaging = ref<boolean>(false)
 const isBatchOperating = ref<boolean>(false)
 const selectedResourceKeys = ref<string[]>([])
+/**
+ * 卡片取消收藏遮罩状态：removing 取消收藏中，removed 已取消收藏但保留原位可还原，
+ * restoring 还原中；记录所属收藏夹以便还原。点击取消收藏即调用接口，不再二次确认；误删由撤销兜底。
+ */
+type RemoveStatus = 'removing' | 'removed' | 'restoring'
+const removeStatuses = reactive(new Map<string, { categoryId: number; status: RemoveStatus }>())
 const targetCategory = ref<CategoryItem>()
 const batchTransferDialogVisible = ref<boolean>(false)
 const batchTransferAction = ref<BatchTransferAction>('copy')
@@ -75,11 +88,12 @@ const editFolderDialogVisible = ref<boolean>(false)
 const editFolderId = ref<number>()
 const editFolderTitle = ref<string>('')
 const editFolderPublic = ref<boolean>(true)
-const itemMenuTarget = ref<{ type: SidebarManageSection, id: number } | null>(null)
+const itemMenuTarget = ref<{ type: SidebarManageSection; id: number } | null>(null)
 const itemMenuStyles = ref<CSSProperties>({})
 const draggedFavoriteResources = ref<FavoriteItem[]>([])
 const dragDropTarget = ref<number | 'trash' | null>(null)
 let contentRequestVersion = 0
+let hasFilledViewport = false
 let disposed = false
 
 onBeforeUnmount(() => {
@@ -104,51 +118,50 @@ const favoriteViewOptions = computed(() => [
 const selectedContentTitle = computed(() => {
   if (favoriteView.value === 'season')
     return selectedSeason.value?.title || t('favorites.season_section_title')
-  if (favoriteView.value === 'article')
-    return t('favorites.article_section_title')
+  if (favoriteView.value === 'article') return t('favorites.article_section_title')
   return selectedCategory.value?.title || t('favorites.video_section_title')
 })
 
 const selectedContentCount = computed(() => {
-  if (favoriteView.value === 'season')
-    return selectedSeason.value?.media_count ?? 0
+  if (favoriteView.value === 'season') return selectedSeason.value?.media_count ?? 0
   if (favoriteView.value === 'article')
-    return articleFavoriteCount.value ?? favoriteArticles.length
+    return articleFavoriteCount.value ?? favoriteArticles.value.length
   return selectedCategory.value?.media_count ?? 0
 })
 
 const selectedContentCover = computed(() => {
-  if (activatedCategoryCover.value)
-    return activatedCategoryCover.value
-  if (favoriteView.value === 'season')
-    return selectedSeason.value?.cover || ''
-  if (favoriteView.value === 'article' && favoriteArticles[0])
-    return getFavoriteArticleCover(favoriteArticles[0])
+  if (activatedCategoryCover.value) return activatedCategoryCover.value
+  if (favoriteView.value === 'season') return selectedSeason.value?.cover || ''
+  if (favoriteView.value === 'article' && favoriteArticles.value[0])
+    return getFavoriteArticleCover(favoriteArticles.value[0])
   return ''
 })
 
 const canBatchManage = computed(() => {
-  return favoriteView.value === 'video'
-    && searchScope.value === 'current'
-    && Boolean(selectedCategory.value)
+  return (
+    favoriteView.value === 'video' &&
+    searchScope.value === 'current' &&
+    Boolean(selectedCategory.value)
+  )
 })
 
 const selectedFavoriteResources = computed(() => {
   const selectedKeys = new Set(selectedResourceKeys.value)
-  return favoriteResources.filter(item => selectedKeys.has(getFavoriteResourceKey(item)))
+  return favoriteResources.value.filter((item) => selectedKeys.has(getFavoriteResourceKey(item)))
 })
 
 const selectedCount = computed(() => selectedFavoriteResources.value.length)
 
 const isAllCurrentPageSelected = computed(() => {
-  return favoriteResources.length > 0
-    && favoriteResources.every(item => selectedResourceKeys.value.includes(getFavoriteResourceKey(item)))
+  if (favoriteResources.value.length === 0) return false
+  const selectedKeys = new Set(selectedResourceKeys.value)
+  return favoriteResources.value.every((item) => selectedKeys.has(getFavoriteResourceKey(item)))
 })
 
 const targetCategoryOptions = computed(() => {
   return favoriteCategories
-    .filter(item => item.id !== selectedCategory.value?.id)
-    .map(item => ({ label: item.title, value: item }))
+    .filter((item) => item.id !== selectedCategory.value?.id)
+    .map((item) => ({ label: item.title, value: item }))
 })
 
 const batchTransferDialogTitle = computed(() => {
@@ -164,32 +177,44 @@ const batchTransferDialogDesc = computed(() => {
 })
 
 const defaultFolderId = computed(() => favoriteCategories[0]?.id)
-const editableFolderIds = computed(() => favoriteCategories.filter(item => item.id !== defaultFolderId.value).map(item => item.id))
+const editableFolderIds = computed(() =>
+  favoriteCategories.filter((item) => item.id !== defaultFolderId.value).map((item) => item.id),
+)
 const selectedFolderCount = computed(() => selectedFolderIds.value.length)
 const selectedSeasonCount = computed(() => selectedSeasonIds.value.length)
 const isManagingFolder = computed(() => sidebarManageSection.value === 'folder')
 const isManagingSeason = computed(() => sidebarManageSection.value === 'season')
 const canEditSelectedFolder = computed(() => selectedFolderIds.value.length === 1)
 const isAllFoldersSelected = computed(() => {
-  return editableFolderIds.value.length > 0
-    && editableFolderIds.value.every(id => selectedFolderIds.value.includes(id))
+  return (
+    editableFolderIds.value.length > 0 &&
+    editableFolderIds.value.every((id) => selectedFolderIds.value.includes(id))
+  )
 })
 const isAllSeasonsSelected = computed(() => {
-  return collectedFavoriteSeasons.length > 0
-    && collectedFavoriteSeasons.every(item => selectedSeasonIds.value.includes(item.id))
+  return (
+    collectedFavoriteSeasons.length > 0 &&
+    collectedFavoriteSeasons.every((item) => selectedSeasonIds.value.includes(item.id))
+  )
 })
 const itemMenuOptions = computed((): ContextMenuOption[] => {
-  if (!itemMenuTarget.value)
-    return []
+  if (!itemMenuTarget.value) return []
 
   if (itemMenuTarget.value.type === 'folder') {
     return [
-      { value: 'edit', label: t('favorites.edit_folder'), icon: 'i-tabler:edit' },
-      { value: 'delete', label: t('common.operation.delete'), icon: 'i-tabler:trash', danger: true },
+      { value: 'edit', label: t('favorites.edit_folder'), icon: 'i-tabler-pencil' },
+      {
+        value: 'delete',
+        label: t('common.operation.delete'),
+        icon: 'i-tabler-trash',
+        danger: true,
+      },
     ]
   }
 
-  return [{ value: 'unfav', label: t('favorites.unfavorite'), icon: 'i-tabler:star-off', danger: true }]
+  return [
+    { value: 'unfav', label: t('favorites.unfavorite'), icon: 'i-tabler-star-off', danger: true },
+  ]
 })
 
 // 搜索范围选项
@@ -210,16 +235,12 @@ onMounted(() => {
 })
 
 async function initData() {
-  await Promise.all([
-    getFavoriteCategories(),
-    getCollectedFavoriteSeasons(),
-  ])
+  await Promise.all([getFavoriteCategories(), getCollectedFavoriteSeasons()])
 
   if (favoriteCategories.length > 0) {
     selectedCategory.value = favoriteCategories[0]
     loadSelectedContent()
-  }
-  else {
+  } else {
     isFullPageLoading.value = false
     noMoreContent.value = true
   }
@@ -228,40 +249,38 @@ async function initData() {
 function initPageAction() {
   handleReachBottom.value = async () => {
     // 视频/合集列表由 VideoCardGrid 自己监听 sentinel；全局哨兵只负责图文收藏。
-    if (favoriteView.value !== 'article')
-      return
+    if (favoriteView.value !== 'article') return
 
-    if (isLoading.value || noMoreContent.value)
-      return
+    if (isLoading.value || noMoreContent.value) return
 
     setTimeout(() => {
-      if (!isLoading.value && !noMoreContent.value)
-        loadNextPage()
+      if (!isLoading.value && !noMoreContent.value) loadNextPage()
     }, 50)
   }
 
   handlePageRefresh.value = () => {
-    if (isLoading.value)
-      return
+    if (isLoading.value) return
 
     loadSelectedContent()
   }
 }
 
 async function getFavoriteCategories() {
+  const uid = getUserID()
   const res: FavoritesCategoryResult = await api.favorite.getFavoriteCategories({
-    up_mid: getUserID(),
+    up_mid: uid,
   })
-  if (res.code === 0)
+  if (res.code === 0) {
     favoriteCategories.push(...res.data.list)
+    rememberDefaultFavoriteFolderId(uid, res.data.list)
+  }
 }
 
 async function getCollectedFavoriteSeasons() {
   const res: CollectedFavoriteSeasonsResult = await api.favorite.getCollectedFavoriteSeasons({
     up_mid: getUserID(),
   })
-  if (res.code === 0)
-    collectedFavoriteSeasons.push(...res.data.list)
+  if (res.code === 0) collectedFavoriteSeasons.push(...res.data.list)
 }
 
 function resetBatchSelection() {
@@ -297,27 +316,22 @@ function toggleSidebarManage(section: SidebarManageSection) {
 }
 
 function toggleCurrentSidebarManage() {
-  if (favoriteView.value === 'video')
-    toggleSidebarManage('folder')
-  else if (favoriteView.value === 'season')
-    toggleSidebarManage('season')
+  if (favoriteView.value === 'video') toggleSidebarManage('folder')
+  else if (favoriteView.value === 'season') toggleSidebarManage('season')
 }
 
 function toggleFolderSelection(item: CategoryItem) {
-  if (item.id === defaultFolderId.value)
-    return
+  if (item.id === defaultFolderId.value) return
 
   if (selectedFolderIds.value.includes(item.id))
-    selectedFolderIds.value = selectedFolderIds.value.filter(id => id !== item.id)
-  else
-    selectedFolderIds.value = [...selectedFolderIds.value, item.id]
+    selectedFolderIds.value = selectedFolderIds.value.filter((id) => id !== item.id)
+  else selectedFolderIds.value = [...selectedFolderIds.value, item.id]
 }
 
 function toggleSeasonSelection(item: CollectedFavoriteSeason) {
   if (selectedSeasonIds.value.includes(item.id))
-    selectedSeasonIds.value = selectedSeasonIds.value.filter(id => id !== item.id)
-  else
-    selectedSeasonIds.value = [...selectedSeasonIds.value, item.id]
+    selectedSeasonIds.value = selectedSeasonIds.value.filter((id) => id !== item.id)
+  else selectedSeasonIds.value = [...selectedSeasonIds.value, item.id]
 }
 
 function handleCategoryItemClick(item: CategoryItem) {
@@ -341,7 +355,9 @@ function toggleSelectAllFolders() {
 }
 
 function toggleSelectAllSeasons() {
-  selectedSeasonIds.value = isAllSeasonsSelected.value ? [] : collectedFavoriteSeasons.map(item => item.id)
+  selectedSeasonIds.value = isAllSeasonsSelected.value
+    ? []
+    : collectedFavoriteSeasons.map((item) => item.id)
 }
 
 function isFavoriteFolderPrivate(folder: CategoryItem) {
@@ -349,16 +365,14 @@ function isFavoriteFolderPrivate(folder: CategoryItem) {
 }
 
 function openEditFolderDialog() {
-  if (!canEditSelectedFolder.value || isSidebarOperating.value)
-    return
+  if (!canEditSelectedFolder.value || isSidebarOperating.value) return
 
   openSingleEditFolder(selectedFolderIds.value[0])
 }
 
 function openSingleEditFolder(folderId: number) {
-  const folder = favoriteCategories.find(item => item.id === folderId)
-  if (!folder)
-    return
+  const folder = favoriteCategories.find((item) => item.id === folderId)
+  if (!folder) return
 
   editFolderId.value = folder.id
   editFolderTitle.value = folder.title
@@ -396,8 +410,7 @@ async function handleEditFolderConfirm() {
   }
 
   const folderId = editFolderId.value
-  if (!folderId)
-    return
+  if (!folderId) return
 
   isSidebarOperating.value = true
   try {
@@ -412,7 +425,7 @@ async function handleEditFolderConfirm() {
       return
     }
 
-    const folder = favoriteCategories.find(item => item.id === folderId)
+    const folder = favoriteCategories.find((item) => item.id === folderId)
     if (folder) {
       folder.title = title
       folder.attr = editFolderPublic.value ? folder.attr & ~1 : folder.attr | 1
@@ -420,8 +433,7 @@ async function handleEditFolderConfirm() {
     closeEditFolderDialog()
     exitSidebarManage()
     notifyTopBarFavoritesChanged()
-  }
-  finally {
+  } finally {
     isSidebarOperating.value = false
   }
 }
@@ -436,21 +448,18 @@ async function deleteFolders(ids: number[]) {
       toast.error(res.message || t('favorites.delete_folders_failed'))
       return false
     }
-  }
-  catch {
+  } catch {
     toast.error(t('favorites.delete_folders_failed'))
     return false
   }
 
   for (let index = favoriteCategories.length - 1; index >= 0; index--) {
-    if (ids.includes(favoriteCategories[index].id))
-      favoriteCategories.splice(index, 1)
+    if (ids.includes(favoriteCategories[index].id)) favoriteCategories.splice(index, 1)
   }
 
   if (selectedCategory.value && ids.includes(selectedCategory.value.id)) {
     selectedCategory.value = favoriteCategories[0]
-    if (favoriteView.value === 'video')
-      loadSelectedContent()
+    if (favoriteView.value === 'video') loadSelectedContent()
   }
   notifyTopBarFavoritesChanged()
   return true
@@ -459,31 +468,30 @@ async function deleteFolders(ids: number[]) {
 async function unfavSeasons(ids: number[]) {
   const failedIds: number[] = []
   for (const seasonId of ids) {
-    const season = collectedFavoriteSeasons.find(item => item.id === seasonId)
+    const season = collectedFavoriteSeasons.find((item) => item.id === seasonId)
     if (!season) {
       failedIds.push(seasonId)
       continue
     }
 
     try {
-      const res = season.type === 11
-        ? await api.favorite.unfavFavoriteFolder({
-            media_id: seasonId,
-            csrf: getCSRF(),
-          })
-        : await api.favorite.unfavFavoriteSeason({
-            season_id: seasonId,
-            csrf: getCSRF(),
-          })
-      if (res.code !== 0)
-        failedIds.push(seasonId)
-    }
-    catch {
+      const res =
+        season.type === 11
+          ? await api.favorite.unfavFavoriteFolder({
+              media_id: seasonId,
+              csrf: getCSRF(),
+            })
+          : await api.favorite.unfavFavoriteSeason({
+              season_id: seasonId,
+              csrf: getCSRF(),
+            })
+      if (res.code !== 0) failedIds.push(seasonId)
+    } catch {
       failedIds.push(seasonId)
     }
   }
 
-  const removedIds = ids.filter(id => !failedIds.includes(id))
+  const removedIds = ids.filter((id) => !failedIds.includes(id))
   for (let index = collectedFavoriteSeasons.length - 1; index >= 0; index--) {
     if (removedIds.includes(collectedFavoriteSeasons[index].id))
       collectedFavoriteSeasons.splice(index, 1)
@@ -491,60 +499,52 @@ async function unfavSeasons(ids: number[]) {
 
   if (selectedSeason.value && removedIds.includes(selectedSeason.value.id)) {
     selectedSeason.value = collectedFavoriteSeasons[0]
-    if (favoriteView.value === 'season')
-      loadSelectedContent()
+    if (favoriteView.value === 'season') loadSelectedContent()
   }
 
   if (failedIds.length > 0)
     toast.error(t('favorites.unfav_seasons_failed', { count: failedIds.length }))
-  if (removedIds.length > 0)
-    notifyTopBarFavoritesChanged()
+  if (removedIds.length > 0) notifyTopBarFavoritesChanged()
   return failedIds
 }
 
 async function handleBatchDeleteFolders() {
-  if (selectedFolderCount.value === 0 || isSidebarOperating.value)
-    return
+  if (selectedFolderCount.value === 0 || isSidebarOperating.value) return
 
-  const result = await showConfirmDialog(t('favorites.delete_folders_confirm', { count: selectedFolderCount.value }))
-  if (!result)
-    return
+  const result = await showConfirmDialog(
+    t('favorites.delete_folders_confirm', { count: selectedFolderCount.value }),
+  )
+  if (!result) return
 
   isSidebarOperating.value = true
   try {
-    if (await deleteFolders([...selectedFolderIds.value]))
-      exitSidebarManage()
-  }
-  finally {
+    if (await deleteFolders([...selectedFolderIds.value])) exitSidebarManage()
+  } finally {
     isSidebarOperating.value = false
   }
 }
 
 async function handleBatchUnfavSeasons() {
-  if (selectedSeasonCount.value === 0 || isSidebarOperating.value)
-    return
+  if (selectedSeasonCount.value === 0 || isSidebarOperating.value) return
 
-  const result = await showConfirmDialog(t('favorites.unfav_seasons_confirm', { count: selectedSeasonCount.value }))
-  if (!result)
-    return
+  const result = await showConfirmDialog(
+    t('favorites.unfav_seasons_confirm', { count: selectedSeasonCount.value }),
+  )
+  if (!result) return
 
   isSidebarOperating.value = true
   try {
     const failedIds = await unfavSeasons([...selectedSeasonIds.value])
-    if (failedIds.length === 0)
-      exitSidebarManage()
-    else
-      selectedSeasonIds.value = failedIds
-  }
-  finally {
+    if (failedIds.length === 0) exitSidebarManage()
+    else selectedSeasonIds.value = failedIds
+  } finally {
     isSidebarOperating.value = false
   }
 }
 
 async function handleItemMenuSelect(value: string | number) {
   const target = itemMenuTarget.value
-  if (!target || isSidebarOperating.value)
-    return
+  if (!target || isSidebarOperating.value) return
 
   // Capture target then close menu before any await, so a later closeItemMenu
   // from ContextMenu cannot race with the confirm dialog lifecycle.
@@ -557,28 +557,24 @@ async function handleItemMenuSelect(value: string | number) {
     }
 
     const result = await showConfirmDialog(t('favorites.delete_folders_confirm', { count: 1 }))
-    if (!result)
-      return
+    if (!result) return
 
     isSidebarOperating.value = true
     try {
       await deleteFolders([target.id])
-    }
-    finally {
+    } finally {
       isSidebarOperating.value = false
     }
     return
   }
 
   const result = await showConfirmDialog(t('favorites.unfav_seasons_confirm', { count: 1 }))
-  if (!result)
-    return
+  if (!result) return
 
   isSidebarOperating.value = true
   try {
     await unfavSeasons([target.id])
-  }
-  finally {
+  } finally {
     isSidebarOperating.value = false
   }
 }
@@ -594,9 +590,8 @@ function isSelectedFavoriteResource(item: FavoriteResource | FavoriteItem) {
 function toggleFavoriteResourceSelection(item: FavoriteResource | FavoriteItem) {
   const key = getFavoriteResourceKey(item)
   if (selectedResourceKeys.value.includes(key))
-    selectedResourceKeys.value = selectedResourceKeys.value.filter(itemKey => itemKey !== key)
-  else
-    selectedResourceKeys.value = [...selectedResourceKeys.value, key]
+    selectedResourceKeys.value = selectedResourceKeys.value.filter((itemKey) => itemKey !== key)
+  else selectedResourceKeys.value = [...selectedResourceKeys.value, key]
 }
 
 function handleFavoriteCardClick(item: FavoriteItem, event: MouseEvent) {
@@ -608,7 +603,7 @@ function handleFavoriteCardClick(item: FavoriteItem, event: MouseEvent) {
 function toggleSelectAllCurrentPage() {
   selectedResourceKeys.value = isAllCurrentPageSelected.value
     ? []
-    : favoriteResources.map(item => getFavoriteResourceKey(item))
+    : favoriteResources.value.map((item) => getFavoriteResourceKey(item))
 }
 
 function toggleBatchManage() {
@@ -616,43 +611,61 @@ function toggleBatchManage() {
     closeBatchManage()
     return
   }
-  if (!canBatchManage.value)
-    return
+  if (!canBatchManage.value) return
 
+  flushRemovedResources()
   exitSidebarManage()
   closeItemMenu()
   isBatchManaging.value = true
 }
 
-function getFavoriteResourceParam(resources: Array<FavoriteResource | FavoriteItem>) {
-  return resources.map(item => getFavoriteResourceKey(item)).join(',')
-}
+function removeResourcesFromList(
+  categoryId: number,
+  resourceKeys: string[],
+  requestVersion: number,
+) {
+  const category = favoriteCategories.find((item) => item.id === categoryId)
+  if (category) category.media_count = Math.max(0, category.media_count - resourceKeys.length)
 
-function removeResourcesFromList(categoryId: number, resourceKeys: string[], requestVersion: number) {
-  const category = favoriteCategories.find(item => item.id === categoryId)
-  if (category)
-    category.media_count = Math.max(0, category.media_count - resourceKeys.length)
-
-  if (requestVersion !== contentRequestVersion || favoriteView.value !== 'video' || selectedCategory.value?.id !== categoryId)
+  if (
+    requestVersion !== contentRequestVersion ||
+    favoriteView.value !== 'video' ||
+    selectedCategory.value?.id !== categoryId
+  )
     return
 
   const selectedKeys = new Set(resourceKeys)
-  for (let index = favoriteResources.length - 1; index >= 0; index--) {
-    if (selectedKeys.has(getFavoriteResourceKey(favoriteResources[index])))
-      favoriteResources.splice(index, 1)
+  favoriteResources.value = favoriteResources.value.filter(
+    (item) => !selectedKeys.has(getFavoriteResourceKey(item)),
+  )
+  hasFilledViewport = false
+  selectedResourceKeys.value = selectedResourceKeys.value.filter((key) => !selectedKeys.has(key))
+}
+
+/** 批量管理前清理遮罩：已取消收藏的卡片移出列表，避免被再次选中 */
+function flushRemovedResources() {
+  const keysToRemove = new Set<string>()
+  for (const [key, state] of removeStatuses) {
+    if (state.status === 'removed') {
+      removeStatuses.delete(key)
+      keysToRemove.add(key)
+    }
   }
-  selectedResourceKeys.value = selectedResourceKeys.value.filter(key => !selectedKeys.has(key))
+  if (keysToRemove.size > 0) {
+    favoriteResources.value = favoriteResources.value.filter(
+      (item) => !keysToRemove.has(getFavoriteResourceKey(item)),
+    )
+    hasFilledViewport = false
+  }
 }
 
 function increaseTargetCategoryCount(categoryId: number, count: number) {
-  const category = favoriteCategories.find(item => item.id === categoryId)
-  if (category)
-    category.media_count += count
+  const category = favoriteCategories.find((item) => item.id === categoryId)
+  if (category) category.media_count += count
 }
 
 async function deleteFavoriteResources(resources: FavoriteItem[]) {
-  if (!selectedCategory.value || resources.length === 0 || isBatchOperating.value)
-    return false
+  if (!selectedCategory.value || resources.length === 0 || isBatchOperating.value) return false
 
   const categoryId = selectedCategory.value.id
   const resourceKeys = resources.map(getFavoriteResourceKey)
@@ -675,15 +688,13 @@ async function deleteFavoriteResources(resources: FavoriteItem[]) {
       notifyTopBarFavoritesChanged()
     }
     return requestVersion === contentRequestVersion && getUserID() === accountId
-  }
-  finally {
+  } finally {
     isBatchOperating.value = false
   }
 }
 
 async function moveFavoriteResources(resources: FavoriteItem[], destination: CategoryItem) {
-  if (!selectedCategory.value || resources.length === 0 || isBatchOperating.value)
-    return false
+  if (!selectedCategory.value || resources.length === 0 || isBatchOperating.value) return false
 
   const categoryId = selectedCategory.value.id
   const targetId = destination.id
@@ -710,8 +721,7 @@ async function moveFavoriteResources(resources: FavoriteItem[], destination: Cat
       notifyTopBarFavoritesChanged()
     }
     return requestVersion === contentRequestVersion && getUserID() === accountId
-  }
-  finally {
+  } finally {
     isBatchOperating.value = false
   }
 }
@@ -722,19 +732,23 @@ function resetFavoriteDragState() {
 }
 
 function handleFavoriteDragStart(item: FavoriteItem, event: DragEvent) {
-  if (!settings.value.enableFavoritesDragAndDrop || !canBatchManage.value || isBatchOperating.value) {
+  if (
+    !settings.value.enableFavoritesDragAndDrop ||
+    !canBatchManage.value ||
+    isBatchOperating.value
+  ) {
     event.preventDefault()
     return
   }
 
-  const resources = isBatchManaging.value && isSelectedFavoriteResource(item)
-    ? [...selectedFavoriteResources.value]
-    : [item]
+  const resources =
+    isBatchManaging.value && isSelectedFavoriteResource(item)
+      ? [...selectedFavoriteResources.value]
+      : [item]
 
   draggedFavoriteResources.value = resources
-  event.dataTransfer?.setData('text/plain', getFavoriteResourceParam(resources))
-  if (event.dataTransfer)
-    event.dataTransfer.effectAllowed = 'move'
+  event.dataTransfer?.setData('text/plain', resources.map(getFavoriteResourceKey).join(','))
+  if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move'
 }
 
 function handleFavoriteDragEnd() {
@@ -742,42 +756,42 @@ function handleFavoriteDragEnd() {
 }
 
 function handleFavoriteDragOver(target: number | 'trash', event: DragEvent) {
-  if (!isDraggingFavoriteResources.value || isBatchOperating.value)
-    return
+  if (!isDraggingFavoriteResources.value || isBatchOperating.value) return
   event.preventDefault()
-  if (event.dataTransfer)
-    event.dataTransfer.dropEffect = 'move'
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
   dragDropTarget.value = target
 }
 
 async function handleFavoriteFolderDrop(destination: CategoryItem, event: DragEvent) {
-  if (!isDraggingFavoriteResources.value || destination.id === selectedCategory.value?.id)
-    return
+  if (!isDraggingFavoriteResources.value || destination.id === selectedCategory.value?.id) return
   event.preventDefault()
   const resources = [...draggedFavoriteResources.value]
   resetFavoriteDragState()
-  if (await moveFavoriteResources(resources, destination))
-    closeBatchManage()
+  if (await moveFavoriteResources(resources, destination)) closeBatchManage()
 }
 
 async function handleFavoriteTrashDrop(event: DragEvent) {
-  if (!isDraggingFavoriteResources.value)
-    return
+  if (!isDraggingFavoriteResources.value) return
   event.preventDefault()
   const resources = [...draggedFavoriteResources.value]
   resetFavoriteDragState()
 
-  if (await deleteFavoriteResources(resources))
-    closeBatchManage()
+  if (await deleteFavoriteResources(resources)) closeBatchManage()
 }
 
-watch(() => settings.value.enableFavoritesDragAndDrop, (enabled) => {
-  if (!enabled)
-    resetFavoriteDragState()
-})
+watch(
+  () => settings.value.enableFavoritesDragAndDrop,
+  (enabled) => {
+    if (!enabled) resetFavoriteDragState()
+  },
+)
 
 function openBatchTransferDialog(action: BatchTransferAction) {
-  if (selectedCount.value === 0 || targetCategoryOptions.value.length === 0 || isBatchOperating.value)
+  if (
+    selectedCount.value === 0 ||
+    targetCategoryOptions.value.length === 0 ||
+    isBatchOperating.value
+  )
     return
 
   batchTransferAction.value = action
@@ -791,17 +805,17 @@ function selectTargetCategory(category: CategoryItem) {
 }
 
 async function handleBatchDelete() {
-  if (!selectedCategory.value || selectedCount.value === 0 || isBatchOperating.value)
-    return
+  if (!selectedCategory.value || selectedCount.value === 0 || isBatchOperating.value) return
   const categoryId = selectedCategory.value.id
   const resourceKeys = selectedFavoriteResources.value.map(getFavoriteResourceKey)
   const requestVersion = contentRequestVersion
   const accountId = getUserID()
   isBatchOperating.value = true
   try {
-    const result = await showConfirmDialog(t('favorites.batch_unfavorite_confirm', { count: resourceKeys.length }))
-    if (!result || requestVersion !== contentRequestVersion || getUserID() !== accountId)
-      return
+    const result = await showConfirmDialog(
+      t('favorites.batch_unfavorite_confirm', { count: resourceKeys.length }),
+    )
+    if (!result || requestVersion !== contentRequestVersion || getUserID() !== accountId) return
 
     const res = await api.favorite.patchDelFavoriteResources({
       resources: resourceKeys.join(','),
@@ -812,14 +826,18 @@ async function handleBatchDelete() {
       removeResourcesFromList(categoryId, resourceKeys, requestVersion)
       notifyTopBarFavoritesChanged()
     }
-  }
-  finally {
+  } finally {
     isBatchOperating.value = false
   }
 }
 
 async function handleBatchMove() {
-  if (!selectedCategory.value || !targetCategory.value || selectedCount.value === 0 || isBatchOperating.value)
+  if (
+    !selectedCategory.value ||
+    !targetCategory.value ||
+    selectedCount.value === 0 ||
+    isBatchOperating.value
+  )
     return
 
   const categoryId = selectedCategory.value.id
@@ -839,18 +857,21 @@ async function handleBatchMove() {
     if (res.code === 0 && getUserID() === accountId) {
       increaseTargetCategoryCount(targetId, resourceKeys.length)
       removeResourcesFromList(categoryId, resourceKeys, requestVersion)
-      if (requestVersion === contentRequestVersion)
-        closeBatchManage()
+      if (requestVersion === contentRequestVersion) closeBatchManage()
       notifyTopBarFavoritesChanged()
     }
-  }
-  finally {
+  } finally {
     isBatchOperating.value = false
   }
 }
 
 async function handleBatchCopy() {
-  if (!selectedCategory.value || !targetCategory.value || selectedCount.value === 0 || isBatchOperating.value)
+  if (
+    !selectedCategory.value ||
+    !targetCategory.value ||
+    selectedCount.value === 0 ||
+    isBatchOperating.value
+  )
     return
 
   const categoryId = selectedCategory.value.id
@@ -871,36 +892,45 @@ async function handleBatchCopy() {
       increaseTargetCategoryCount(targetId, resourceKeys.length)
       if (requestVersion === contentRequestVersion) {
         const copiedKeys = new Set(resourceKeys)
-        selectedResourceKeys.value = selectedResourceKeys.value.filter(key => !copiedKeys.has(key))
+        selectedResourceKeys.value = selectedResourceKeys.value.filter(
+          (key) => !copiedKeys.has(key),
+        )
         closeBatchTransferDialog()
       }
       notifyTopBarFavoritesChanged()
     }
-  }
-  finally {
+  } finally {
     isBatchOperating.value = false
   }
 }
 
 async function handleBatchTransferConfirm() {
-  if (batchTransferAction.value === 'copy')
-    await handleBatchCopy()
-  else
-    await handleBatchMove()
+  if (batchTransferAction.value === 'copy') await handleBatchCopy()
+  else await handleBatchMove()
+}
+
+function getFavoriteItemKey(item: FavoriteItem) {
+  return item.id
+}
+
+function handleGridRefresh() {
+  handlePageRefresh.value?.()
 }
 
 function resetContentState() {
   contentRequestVersion += 1
+  hasFilledViewport = false
   resetBatchSelection()
+  removeStatuses.clear()
   currentPageNum.value = 1
-  favoriteResources.length = 0
-  favoriteArticles.length = 0
+  favoriteResources.value = []
+  favoriteArticles.value = []
   articleFavoriteOffset.value = ''
-  if (favoriteView.value === 'article')
-    articleFavoriteCount.value = undefined
+  if (favoriteView.value === 'article') articleFavoriteCount.value = undefined
   loadedSeasonMedias.value = []
   loadedSeasonComplete.value = false
-  activatedCategoryCover.value = favoriteView.value === 'season' ? selectedSeason.value?.cover || '' : ''
+  activatedCategoryCover.value =
+    favoriteView.value === 'season' ? selectedSeason.value?.cover || '' : ''
   noMoreContent.value = false
   isLoading.value = false
   isFullPageLoading.value = true
@@ -911,8 +941,8 @@ function loadSelectedContent() {
   const requestVersion = resetContentState()
 
   if (
-    (favoriteView.value === 'video' && !selectedCategory.value)
-    || (favoriteView.value === 'season' && !selectedSeason.value)
+    (favoriteView.value === 'video' && !selectedCategory.value) ||
+    (favoriteView.value === 'season' && !selectedSeason.value)
   ) {
     isFullPageLoading.value = false
     noMoreContent.value = true
@@ -928,53 +958,54 @@ function loadSelectedContent() {
 }
 
 function loadNextPage() {
-  if (isLoading.value || noMoreContent.value)
-    return
+  if (isLoading.value || noMoreContent.value) return
 
   currentPageNum.value += 1
   void loadActiveContent(currentPageNum.value, contentRequestVersion)
 }
 
 async function loadActiveContent(pn: number, requestVersion: number) {
-  if (requestVersion !== contentRequestVersion)
-    return
+  if (requestVersion !== contentRequestVersion) return
 
-  if (pn === 1)
-    isFullPageLoading.value = true
+  if (pn === 1) isFullPageLoading.value = true
   isLoading.value = true
 
   try {
     if (favoriteView.value === 'article') {
       await getFavoriteArticles(pn, requestVersion)
-    }
-    else if (favoriteView.value === 'season') {
+    } else if (favoriteView.value === 'season') {
       await getFavoriteSeasonResources(selectedSeason.value!.id, pn, requestVersion)
+    } else {
+      const mediaId =
+        searchScope.value === 'all'
+          ? (favoriteCategories[0]?.id ?? selectedCategory.value!.id)
+          : selectedCategory.value!.id
+      await getFavoriteResources(
+        mediaId,
+        pn,
+        keyword.value,
+        searchScope.value === 'all' ? 1 : 0,
+        requestVersion,
+      )
     }
-    else {
-      const mediaId = searchScope.value === 'all'
-        ? favoriteCategories[0]?.id ?? selectedCategory.value!.id
-        : selectedCategory.value!.id
-      await getFavoriteResources(mediaId, pn, keyword.value, searchScope.value === 'all' ? 1 : 0, requestVersion)
-    }
-  }
-  catch {
-    if (requestVersion === contentRequestVersion)
-      noMoreContent.value = true
-  }
-  finally {
+  } catch {
+    if (requestVersion === contentRequestVersion) noMoreContent.value = true
+  } finally {
     if (requestVersion === contentRequestVersion) {
       isLoading.value = false
       isFullPageLoading.value = false
     }
   }
 
-  if (requestVersion !== contentRequestVersion || noMoreContent.value)
-    return
+  if (requestVersion !== contentRequestVersion || noMoreContent.value || hasFilledViewport) return
 
-  if (!(await haveScrollbar())) {
-    currentPageNum.value = pn + 1
-    await loadActiveContent(currentPageNum.value, requestVersion)
+  if (await haveScrollbar()) {
+    hasFilledViewport = true
+    return
   }
+
+  currentPageNum.value = pn + 1
+  await loadActiveContent(currentPageNum.value, requestVersion)
 }
 
 /**
@@ -998,8 +1029,7 @@ async function getFavoriteResources(
     type,
   })
 
-  if (requestVersion !== contentRequestVersion)
-    return
+  if (requestVersion !== contentRequestVersion) return
 
   if (res.code !== 0) {
     noMoreContent.value = true
@@ -1009,9 +1039,13 @@ async function getFavoriteResources(
   const pageItems = Array.isArray(res.data.medias)
     ? res.data.medias.filter((item): item is FavoriteItem => item != null)
     : []
-  if (searchScope.value === 'current')
-    activatedCategoryCover.value = res.data.info.cover
-  favoriteResources.push(...pageItems)
+  if (searchScope.value === 'current') activatedCategoryCover.value = res.data.info.cover
+  // 取消收藏/撤销会让服务器页边界移动，按资源标识去重兜底
+  const existingKeys = new Set(favoriteResources.value.map(getFavoriteResourceKey))
+  const addedItems = pageItems.filter((item) => !existingKeys.has(getFavoriteResourceKey(item)))
+  if (addedItems.length > 0) {
+    favoriteResources.value = [...favoriteResources.value, ...addedItems]
+  }
   noMoreContent.value = !res.data.has_more || pageItems.length === 0
 }
 
@@ -1021,9 +1055,13 @@ async function getFavoriteSeasonResources(
   requestVersion = contentRequestVersion,
 ) {
   const accountId = getUserID()
-  const page = await fetchFavoriteSeasonPage(seasonId, pn, FAVORITE_SEASON_PAGE_SIZE, selectedSeason.value?.type)
-  if (disposed || requestVersion !== contentRequestVersion || getUserID() !== accountId)
-    return
+  const page = await fetchFavoriteSeasonPage(
+    seasonId,
+    pn,
+    FAVORITE_SEASON_PAGE_SIZE,
+    selectedSeason.value?.type,
+  )
+  if (disposed || requestVersion !== contentRequestVersion || getUserID() !== accountId) return
 
   if (!page.ok) {
     noMoreContent.value = true
@@ -1045,14 +1083,10 @@ async function getFavoriteSeasonResources(
   loadedSeasonComplete.value = !merged.hasMore
   noMoreContent.value = !merged.hasMore
   activatedCategoryCover.value = page.cover || selectedSeason.value?.cover || ''
-  favoriteResources.length = 0
-  favoriteResources.push(...loadedSeasonMedias.value.map(normalizeSeasonMedia))
+  favoriteResources.value = loadedSeasonMedias.value.map(normalizeSeasonMedia)
 }
 
-async function getFavoriteArticles(
-  pn: number,
-  requestVersion = contentRequestVersion,
-) {
+async function getFavoriteArticles(pn: number, requestVersion = contentRequestVersion) {
   try {
     const res: FavoriteArticlesResult = await api.favorite.getFavoriteArticles({
       page: pn,
@@ -1062,8 +1096,7 @@ async function getFavoriteArticles(
       web_location: '333.1387',
     })
 
-    if (requestVersion !== contentRequestVersion)
-      return
+    if (requestVersion !== contentRequestVersion) return
 
     if (res.code !== 0) {
       noMoreContent.value = true
@@ -1072,36 +1105,37 @@ async function getFavoriteArticles(
     }
 
     const pageArticles = Array.isArray(res.data?.items)
-      ? res.data.items.filter((item): item is FavoriteArticle => item != null && Boolean(item.opus_id))
+      ? res.data.items.filter(
+          (item): item is FavoriteArticle => item != null && Boolean(item.opus_id),
+        )
       : []
-    favoriteArticles.push(...pageArticles)
+    if (pageArticles.length > 0) {
+      favoriteArticles.value = [...favoriteArticles.value, ...pageArticles]
+    }
 
     const nextOffset = res.data?.offset
-    articleFavoriteOffset.value = nextOffset != null && nextOffset !== ''
-      ? String(nextOffset)
-      : (pageArticles.at(-1)?.opus_id ?? '')
+    articleFavoriteOffset.value =
+      nextOffset != null && nextOffset !== ''
+        ? String(nextOffset)
+        : (pageArticles.at(-1)?.opus_id ?? '')
 
     const hasMore = Boolean(res.data?.has_more) && pageArticles.length > 0
     // polymer 接口无 total，仅在没有更多时用已加载条数作为总数
-    if (!hasMore)
-      articleFavoriteCount.value = favoriteArticles.length
+    if (!hasMore) articleFavoriteCount.value = favoriteArticles.value.length
 
-    if (favoriteArticles[0])
-      activatedCategoryCover.value = getFavoriteArticleCover(favoriteArticles[0])
+    if (favoriteArticles.value[0])
+      activatedCategoryCover.value = getFavoriteArticleCover(favoriteArticles.value[0])
 
     noMoreContent.value = !hasMore
-  }
-  catch {
-    if (requestVersion !== contentRequestVersion)
-      return
+  } catch {
+    if (requestVersion !== contentRequestVersion) return
     noMoreContent.value = true
     toast.error(t('favorites.article_load_failed'))
   }
 }
 
 function handleFavoriteViewChange(view: FavoriteView) {
-  if (view === favoriteView.value)
-    return
+  if (view === favoriteView.value) return
 
   closeBatchManage()
   exitSidebarManage()
@@ -1109,8 +1143,7 @@ function handleFavoriteViewChange(view: FavoriteView) {
   favoriteView.value = view
   searchScope.value = 'current'
 
-  if (view === 'video' && !selectedCategory.value)
-    selectedCategory.value = favoriteCategories[0]
+  if (view === 'video' && !selectedCategory.value) selectedCategory.value = favoriteCategories[0]
   else if (view === 'season' && !selectedSeason.value)
     selectedSeason.value = collectedFavoriteSeasons[0]
 
@@ -1138,8 +1171,7 @@ function changeSeason(seasonItem: CollectedFavoriteSeason) {
 }
 
 function handleSearch() {
-  if (favoriteView.value !== 'video')
-    return
+  if (favoriteView.value !== 'video') return
 
   closeBatchManage()
   exitSidebarManage()
@@ -1151,13 +1183,23 @@ function handleSearchScopeChange() {
   handleSearch()
 }
 
+function clearSearchKeyword() {
+  if (!keyword.value) return
+
+  keyword.value = ''
+  handleSearch()
+}
+
 async function handlePlayAll() {
-  if (favoriteView.value === 'article' || searchScope.value === 'all' || isResolvingSeasonPlayAll.value)
+  if (
+    favoriteView.value === 'article' ||
+    searchScope.value === 'all' ||
+    isResolvingSeasonPlayAll.value
+  )
     return
 
   if (favoriteView.value === 'season') {
-    if (!selectedSeason.value)
-      return
+    if (!selectedSeason.value) return
 
     isResolvingSeasonPlayAll.value = true
     try {
@@ -1176,46 +1218,146 @@ async function handlePlayAll() {
       if (result.usedFallback && result.reason !== 'beginning')
         toast.warning(t('favorites.season_play_all_fallback'))
       openLinkToNewTab(result.url)
-    }
-    finally {
+    } finally {
       isResolvingSeasonPlayAll.value = false
     }
     return
   }
 
   if (selectedCategory.value)
-    openLinkToNewTab(`https://www.bilibili.com/list/ml${selectedCategory.value.id}`)
+    openLinkToNewTab(
+      localizeBilibiliUrl(`https://www.bilibili.com/list/ml${selectedCategory.value.id}`),
+    )
 }
 
 function jumpToLoginPage() {
   location.href = 'https://passport.bilibili.com/login'
 }
 
+// 点击即取消收藏，卡片保留在原位并显示可撤销遮罩
 async function handleUnfavorite(favoriteResource: FavoriteResource) {
-  if (!selectedCategory.value || isBatchOperating.value)
-    return
+  const resourceKey = getFavoriteResourceKey(favoriteResource)
+  if (!selectedCategory.value || removeStatuses.has(resourceKey)) return
 
   const categoryId = selectedCategory.value.id
   const requestVersion = contentRequestVersion
   const accountId = getUserID()
-  isBatchOperating.value = true
-  try {
-    const result = await showConfirmDialog(t('favorites.unfavorite_confirm'))
-    if (!result || requestVersion !== contentRequestVersion || getUserID() !== accountId)
-      return
+  removeStatuses.set(resourceKey, { categoryId, status: 'removing' })
+  // 从响应式 Map 取代理引用，避免原始对象与 Proxy 比较恒不等且绕过响应式更新
+  const removeState = removeStatuses.get(resourceKey)
+  if (!removeState) return
 
+  let success = false
+  try {
     const res = await api.favorite.patchDelFavoriteResources({
-      resources: `${favoriteResource.id}:${favoriteResource.type}`,
+      resources: resourceKey,
       media_id: categoryId,
       csrf: getCSRF(),
     })
-    if (res.code === 0 && getUserID() === accountId) {
-      removeResourcesFromList(categoryId, [getFavoriteResourceKey(favoriteResource)], requestVersion)
-      notifyTopBarFavoritesChanged()
+    if (getUserID() !== accountId) return
+    if (res.code !== 0) {
+      if (!disposed) toast.error(res.message)
+      return
     }
+
+    success = true
+    if (!disposed) {
+      const category = favoriteCategories.find((item) => item.id === categoryId)
+      if (category) category.media_count = Math.max(0, category.media_count - 1)
+      // 卡片保留在原位，显示还原按钮；若期间已切入批量管理，则直接移出避免被再次选中
+      if (
+        requestVersion === contentRequestVersion &&
+        removeStatuses.get(resourceKey) === removeState
+      ) {
+        if (isBatchManaging.value) {
+          removeStatuses.delete(resourceKey)
+          favoriteResources.value = favoriteResources.value.filter(
+            (item) => getFavoriteResourceKey(item) !== resourceKey,
+          )
+          selectedResourceKeys.value = selectedResourceKeys.value.filter(
+            (key) => key !== resourceKey,
+          )
+          hasFilledViewport = false
+        } else {
+          removeState.status = 'removed'
+        }
+      }
+    }
+    notifyTopBarFavoritesChanged()
+  } catch (error) {
+    console.error('取消收藏失败:', error)
+  } finally {
+    if (!success && removeStatuses.get(resourceKey) === removeState)
+      removeStatuses.delete(resourceKey)
   }
-  finally {
-    isBatchOperating.value = false
+}
+
+async function restoreFavorite(favoriteResource: FavoriteItem) {
+  const resourceKey = getFavoriteResourceKey(favoriteResource)
+  const removeState = removeStatuses.get(resourceKey)
+  if (!removeState || removeState.status !== 'removed') return
+
+  const { categoryId } = removeState
+  const requestVersion = contentRequestVersion
+  const accountId = getUserID()
+  removeState.status = 'restoring'
+  try {
+    const res = await api.favorite.updateVideoFavorites({
+      rid: favoriteResource.id,
+      type: favoriteResource.type,
+      add_media_ids: String(categoryId),
+      del_media_ids: '',
+      csrf: getCSRF(),
+    })
+    if (getUserID() !== accountId) return
+    if (res.code !== 0) {
+      if (!disposed) toast.error(res.message)
+      return
+    }
+
+    if (!disposed) {
+      const category = favoriteCategories.find((item) => item.id === categoryId)
+      if (category) category.media_count += 1
+      if (
+        requestVersion === contentRequestVersion &&
+        removeStatuses.get(resourceKey) === removeState
+      )
+        removeStatuses.delete(resourceKey)
+    }
+    notifyTopBarFavoritesChanged()
+  } catch (error) {
+    console.error('重新收藏失败:', error)
+  } finally {
+    if (removeStatuses.get(resourceKey) === removeState && removeState.status === 'restoring')
+      removeState.status = 'removed'
+  }
+}
+
+// 收起已取消收藏的占位卡片：条目已从服务器移除，这里仅移出本地列表并清除状态
+// 仅在取消收藏已完成（removed）时可收起，避免请求进行中收起导致状态不一致
+function dismissRemovedFavorite(favoriteResource: FavoriteItem) {
+  const resourceKey = getFavoriteResourceKey(favoriteResource)
+  if (removeStatuses.get(resourceKey)?.status !== 'removed') return
+
+  const next = favoriteResources.value.filter(
+    (item) => getFavoriteResourceKey(item) !== resourceKey,
+  )
+  if (next.length !== favoriteResources.value.length) {
+    favoriteResources.value = next
+    hasFilledViewport = false
+  }
+  removeStatuses.delete(resourceKey)
+}
+
+function getFavoriteRemovedState(item: FavoriteItem): VideoCardRemovedState | undefined {
+  const removeState = removeStatuses.get(getFavoriteResourceKey(item))
+  if (!removeState) return undefined
+
+  return {
+    message: t('favorites.unfavorited'),
+    pending: removeState.status !== 'removed',
+    onUndo: () => void restoreFavorite(item),
+    onDismiss: removeState.status === 'removed' ? () => dismissRemovedFavorite(item) : undefined,
   }
 }
 
@@ -1237,6 +1379,7 @@ function transformFavoriteItem(item: FavoriteItem): Video {
     view: item.cnt_info.play,
     danmaku: item.cnt_info.danmaku,
     publishedTimestamp: item.pubtime,
+    favoriteTimestamp: isValidUnixTimestamp(item.fav_time) ? item.fav_time : undefined,
     bvid: isMusic(item) ? undefined : item.bvid,
     url: isMusic(item) ? `https://www.bilibili.com/audio/au${item.id}` : undefined,
     threePointV2: [],
@@ -1267,7 +1410,8 @@ function normalizeSeasonMedia(item: FavoriteSeasonMedia): FavoriteItem {
     link: item.bvid ? `https://www.bilibili.com/video/${item.bvid}` : '',
     ctime: item.pubtime,
     pubtime: item.pubtime,
-    fav_time: item.fav_time ?? item.pubtime,
+    // 订阅视频合集（type=21）不提供 fav_time，不能拿发布时间伪造收藏时间。
+    fav_time: isValidUnixTimestamp(item.fav_time) ? item.fav_time : 0,
     bv_id: item.bvid,
     bvid: item.bvid,
     season: null,
@@ -1283,16 +1427,13 @@ function getFavoriteArticleCover(item: FavoriteArticle) {
 }
 
 function normalizeFavoriteArticleUrl(url: string) {
-  if (url.startsWith('//'))
-    return `https:${url}`
-  if (url.startsWith('/'))
-    return `https://www.bilibili.com${url}`
+  if (url.startsWith('//')) return `https:${url}`
+  if (url.startsWith('/')) return `https://www.bilibili.com${url}`
   return url
 }
 
 function getFavoriteArticleUrl(item: FavoriteArticle) {
-  if (item.jump_url)
-    return normalizeFavoriteArticleUrl(item.jump_url)
+  if (item.jump_url) return normalizeFavoriteArticleUrl(item.jump_url)
   return `https://www.bilibili.com/opus/${item.opus_id}`
 }
 
@@ -1305,6 +1446,7 @@ function transformFavoriteArticle(item: FavoriteArticle) {
     cover: getFavoriteArticleCover(item),
     author: item.author?.name || '',
     authorMid: mid != null && mid !== '' ? Number(mid) : undefined,
+    authorFace: item.author?.face || undefined,
     view: item.stat?.view || undefined,
     like: item.stat?.like || undefined,
     publishTime: item.pub_time || undefined,
@@ -1319,45 +1461,55 @@ function transformFavoriteArticle(item: FavoriteArticle) {
         {{ selectedContentTitle }} ({{ selectedContentCount }})
       </h3>
 
-      <div
-        v-if="favoriteView === 'video'"
-        class="favorites-toolbar bew-toolbar-controls"
-      >
-        <div v-if="!isBatchManaging" class="toolbar-search-group">
-          <Select v-model="searchScope" class="search-scope-select" :options="searchScopeOptions" @change="handleSearchScopeChange" />
-          <Input
-            v-model="keyword"
-            class="favorites-search-input"
-            :placeholder="searchScope === 'all' ? t('favorites.global_search_placeholder') : t('favorites.search_placeholder')"
-            :aria-label="searchScope === 'all' ? t('favorites.global_search_placeholder') : t('favorites.search_placeholder')"
-            @enter="handleSearch"
-          />
-          <Button
-            type="secondary"
-            :disabled="searchScope === 'all' && !keyword.trim()"
-            :aria-label="$t('common.search')"
-            @click="handleSearch"
-          >
-            <template #left>
-              <div i-tabler:search />
-            </template>
-          </Button>
-        </div>
-
-        <div v-if="canBatchManage" class="toolbar-action-group">
-          <Button
-            v-if="canBatchManage"
-            :type="isBatchManaging ? 'tertiary' : 'secondary'"
-            :disabled="isBatchOperating"
-            @click="toggleBatchManage"
-          >
-            <template #left>
-              <div :class="isBatchManaging ? 'i-tabler:x' : 'i-tabler:list-check'" />
-            </template>
-            {{ isBatchManaging ? t('common.operation.cancel') : t('favorites.batch_manage') }}
-          </Button>
-
-          <template v-if="isBatchManaging">
+      <div v-if="favoriteView === 'video'" class="favorites-toolbar bew-toolbar-controls">
+        <Transition name="fade">
+          <div v-if="!isBatchManaging" key="search" class="toolbar-search-group">
+            <Select
+              v-model="searchScope"
+              class="search-scope-select"
+              :options="searchScopeOptions"
+              @change="handleSearchScopeChange"
+            />
+            <Input
+              v-model="keyword"
+              class="favorites-search-input"
+              :placeholder="
+                searchScope === 'all'
+                  ? t('favorites.global_search_placeholder')
+                  : t('favorites.search_placeholder')
+              "
+              :aria-label="
+                searchScope === 'all'
+                  ? t('favorites.global_search_placeholder')
+                  : t('favorites.search_placeholder')
+              "
+              @enter="handleSearch"
+            >
+              <template #suffix>
+                <button
+                  v-if="keyword"
+                  type="button"
+                  class="bew-toolbar-search-clear"
+                  :aria-label="t('favorites.clear_search')"
+                  :title="t('favorites.clear_search')"
+                  @click="clearSearchKeyword"
+                >
+                  <span class="bew-control-icon i-tabler-x" aria-hidden="true" />
+                </button>
+              </template>
+            </Input>
+            <Button
+              type="secondary"
+              :disabled="searchScope === 'all' && !keyword.trim()"
+              @click="handleSearch"
+            >
+              <template #left>
+                <div i-tabler:search />
+              </template>
+              {{ t('common.search') }}
+            </Button>
+          </div>
+          <div v-else key="batch" class="toolbar-batch-group">
             <Button
               type="secondary"
               :disabled="favoriteResources.length === 0 || isBatchOperating"
@@ -1366,14 +1518,20 @@ function transformFavoriteArticle(item: FavoriteArticle) {
               <template #left>
                 <div :class="isAllCurrentPageSelected ? 'i-tabler:checkbox' : 'i-tabler:square'" />
               </template>
-              {{ isAllCurrentPageSelected ? t('favorites.batch_unselect_all') : t('favorites.batch_select_all') }}
+              {{
+                isAllCurrentPageSelected
+                  ? t('favorites.batch_unselect_all')
+                  : t('favorites.batch_select_all')
+              }}
             </Button>
             <span class="batch-selected-count bew-toolbar-note">
               {{ t('favorites.batch_selected_count', { count: selectedCount }) }}
             </span>
             <Button
               type="secondary"
-              :disabled="selectedCount === 0 || targetCategoryOptions.length === 0 || isBatchOperating"
+              :disabled="
+                selectedCount === 0 || targetCategoryOptions.length === 0 || isBatchOperating
+              "
               @click="openBatchTransferDialog('copy')"
             >
               <template #left>
@@ -1383,7 +1541,9 @@ function transformFavoriteArticle(item: FavoriteArticle) {
             </Button>
             <Button
               type="secondary"
-              :disabled="selectedCount === 0 || targetCategoryOptions.length === 0 || isBatchOperating"
+              :disabled="
+                selectedCount === 0 || targetCategoryOptions.length === 0 || isBatchOperating
+              "
               @click="openBatchTransferDialog('move')"
             >
               <template #left>
@@ -1401,7 +1561,20 @@ function transformFavoriteArticle(item: FavoriteArticle) {
               </template>
               {{ t('favorites.batch_unfavorite') }}
             </Button>
-          </template>
+          </div>
+        </Transition>
+
+        <div v-if="canBatchManage" class="toolbar-action-group">
+          <Button
+            :type="isBatchManaging ? 'tertiary' : 'secondary'"
+            :disabled="isBatchOperating"
+            @click="toggleBatchManage"
+          >
+            <template #left>
+              <div :class="isBatchManaging ? 'i-tabler:x' : 'i-tabler:list-check'" />
+            </template>
+            {{ isBatchManaging ? t('common.operation.cancel') : t('favorites.batch_manage') }}
+          </Button>
         </div>
       </div>
 
@@ -1419,7 +1592,10 @@ function transformFavoriteArticle(item: FavoriteArticle) {
           </div>
           <Empty v-else-if="noMoreContent" :description="t('common.no_more_content')" />
         </div>
-        <div v-else-if="isLoading || isFullPageLoading" class="content-loading content-loading--initial">
+        <div
+          v-else-if="isLoading || isFullPageLoading"
+          class="content-loading content-loading--initial"
+        >
           <Loading />
         </div>
         <Empty v-else :description="t('common.no_data')" />
@@ -1427,7 +1603,13 @@ function transformFavoriteArticle(item: FavoriteArticle) {
 
       <template v-else>
         <Empty
-          v-if="favoriteView === 'video' && searchScope === 'all' && !keyword.trim() && favoriteResources.length === 0 && !isLoading"
+          v-if="
+            favoriteView === 'video' &&
+            searchScope === 'all' &&
+            !keyword.trim() &&
+            favoriteResources.length === 0 &&
+            !isLoading
+          "
           :description="t('favorites.global_search_hint')"
         />
 
@@ -1435,22 +1617,31 @@ function transformFavoriteArticle(item: FavoriteArticle) {
           v-else
           :items="favoriteResources"
           :transform-item="transformFavoriteItem"
-          :get-item-key="item => item.id"
+          :get-item-key="getFavoriteItemKey"
           grid-layout="adaptive"
           :initial-skeleton-count="favoriteView === 'season' ? FAVORITE_SEASON_PAGE_SIZE : 20"
           disable-content-visibility
+          always-recycle-cards
           :loading="isLoading || isFullPageLoading"
           :no-more-content="noMoreContent"
           :empty-description="$t('common.no_more_content')"
           :more-btn="favoriteView === 'video' && !isBatchManaging"
           :hide-author="favoriteView === 'season'"
           :card-click-handler="isBatchManaging ? handleFavoriteCardClick : undefined"
+          :show-preview="!isBatchManaging"
+          :get-removed-state="favoriteView === 'video' ? getFavoriteRemovedState : undefined"
           :cover-top-left-always-visible="isBatchManaging"
-          :item-draggable="() => settings.enableFavoritesDragAndDrop && favoriteView === 'video' && canBatchManage && !isBatchOperating"
+          :item-draggable="
+            () =>
+              settings.enableFavoritesDragAndDrop &&
+              favoriteView === 'video' &&
+              canBatchManage &&
+              !isBatchOperating
+          "
           :item-drag-start-handler="handleFavoriteDragStart"
           :item-drag-end-handler="handleFavoriteDragEnd"
           enable-row-padding
-          @refresh="() => handlePageRefresh?.()"
+          @refresh="handleGridRefresh"
           @load-more="loadNextPage"
         >
           <template v-if="favoriteView === 'video'" #coverTopLeft="{ item }">
@@ -1460,8 +1651,16 @@ function transformFavoriteArticle(item: FavoriteArticle) {
               :class="{ selected: isSelectedFavoriteResource(item) }"
               @click.prevent.stop="toggleFavoriteResourceSelection(item)"
             >
-              <Tooltip :content="$t('favorites.batch_select_item')" placement="bottom-left" type="dark">
-                <div :class="isSelectedFavoriteResource(item) ? 'i-tabler:checkbox' : 'i-tabler:square'" />
+              <Tooltip
+                :content="$t('favorites.batch_select_item')"
+                placement="bottom-left"
+                type="dark"
+              >
+                <div
+                  :class="
+                    isSelectedFavoriteResource(item) ? 'i-tabler:checkbox' : 'i-tabler:square'
+                  "
+                />
               </Tooltip>
             </button>
             <button
@@ -1516,7 +1715,9 @@ function transformFavoriteArticle(item: FavoriteArticle) {
             </div>
             <Radio
               v-model="editFolderPublic"
-              :label="editFolderPublic ? t('favorites.folder_public') : t('favorites.folder_private')"
+              :label="
+                editFolderPublic ? t('favorites.folder_public') : t('favorites.folder_private')
+              "
             />
           </div>
         </div>
@@ -1544,7 +1745,11 @@ function transformFavoriteArticle(item: FavoriteArticle) {
             <span class="batch-target-folder-icon" i-tabler:folder />
             <span class="batch-target-folder-title">{{ option.label }}</span>
             <span class="batch-target-folder-count">{{ option.value.media_count }}</span>
-            <span v-if="targetCategory?.id === option.value.id" class="batch-target-folder-check" i-tabler:check />
+            <span
+              v-if="targetCategory?.id === option.value.id"
+              class="batch-target-folder-check"
+              i-tabler:check
+            />
           </button>
         </div>
       </Dialog>
@@ -1558,13 +1763,17 @@ function transformFavoriteArticle(item: FavoriteArticle) {
           'bew-page-sidebar': !settings.enableSidebarCoverBlur,
         }"
       >
-        <div v-if="settings.enableSidebarCoverBlur" class="favorites-sidebar-background" aria-hidden="true">
+        <div
+          v-if="settings.enableSidebarCoverBlur"
+          class="favorites-sidebar-background"
+          aria-hidden="true"
+        >
           <div />
           <img
             v-if="selectedContentCover"
             :src="removeHttpFromUrl(`${selectedContentCover}@480w_270h_1c`)"
             alt=""
-          >
+          />
         </div>
 
         <div class="favorites-sidebar-content">
@@ -1573,8 +1782,11 @@ function transformFavoriteArticle(item: FavoriteArticle) {
               v-if="selectedContentCover"
               :src="removeHttpFromUrl(`${selectedContentCover}@480w_270h_1c`)"
               :alt="selectedContentTitle"
-            >
-            <span v-else :class="favoriteView === 'article' ? 'i-tabler:article' : 'i-tabler:folder-star'" />
+            />
+            <span
+              v-else
+              :class="favoriteView === 'article' ? 'i-tabler:article' : 'i-tabler:folder-star'"
+            />
           </picture>
 
           <div class="favorites-sidebar-title">
@@ -1582,9 +1794,11 @@ function transformFavoriteArticle(item: FavoriteArticle) {
               {{ selectedContentTitle }}
             </h3>
             <p>
-              {{ favoriteView === 'article'
-                ? t('favorites.article_count', { count: selectedContentCount })
-                : t('favorites.video_count', { count: selectedContentCount }) }}
+              {{
+                favoriteView === 'article'
+                  ? t('favorites.article_count', { count: selectedContentCount })
+                  : t('favorites.video_count', { count: selectedContentCount })
+              }}
             </p>
           </div>
 
@@ -1592,14 +1806,12 @@ function transformFavoriteArticle(item: FavoriteArticle) {
             <div
               class="favorite-view-control bew-segment-control bew-segment-control--surface"
               :class="{
-                'bew-segment-control--static': !settings.enableLiquidSegmentIndicator,
                 'bew-segment-control--solid': !settings.enableFrostedGlass,
               }"
               role="group"
               :aria-label="t('favorites.view_type')"
             >
-              <LiquidSegmentIndicator
-                v-if="settings.enableLiquidSegmentIndicator"
+              <SegmentIndicator
                 :active-key="favoriteView"
                 :white="settings.enableSidebarCoverBlur"
               />
@@ -1624,7 +1836,9 @@ function transformFavoriteArticle(item: FavoriteArticle) {
                 :aria-label="t('favorites.sidebar_manage')"
                 @click="toggleCurrentSidebarManage"
               >
-                <span :class="sidebarManageSection ? 'i-tabler:x' : 'i-tabler:adjustments-horizontal'" />
+                <span
+                  :class="sidebarManageSection ? 'i-tabler:x' : 'i-tabler:adjustments-horizontal'"
+                />
               </button>
             </Tooltip>
           </div>
@@ -1701,29 +1915,56 @@ function transformFavoriteArticle(item: FavoriteArticle) {
                   'row-active': !isManagingFolder && selectedCategory?.id === item.id,
                   'row-selected': isManagingFolder && selectedFolderIds.includes(item.id),
                   'row-disabled': isFullPageLoading,
-                  'row-drop-target': settings.enableFavoritesDragAndDrop && dragDropTarget === item.id,
-                  'row-drop-disabled': settings.enableFavoritesDragAndDrop && isDraggingFavoriteResources && selectedCategory?.id === item.id,
+                  'row-drop-target':
+                    settings.enableFavoritesDragAndDrop && dragDropTarget === item.id,
+                  'row-drop-disabled':
+                    settings.enableFavoritesDragAndDrop &&
+                    isDraggingFavoriteResources &&
+                    selectedCategory?.id === item.id,
                 }"
-                @dragenter.prevent="settings.enableFavoritesDragAndDrop && item.id !== selectedCategory?.id && (dragDropTarget = item.id)"
-                @dragover="settings.enableFavoritesDragAndDrop && item.id !== selectedCategory?.id && handleFavoriteDragOver(item.id, $event)"
-                @drop="settings.enableFavoritesDragAndDrop && handleFavoriteFolderDrop(item, $event)"
+                @dragenter.prevent="
+                  isDraggingFavoriteResources &&
+                  item.id !== selectedCategory?.id &&
+                  (dragDropTarget = item.id)
+                "
+                @dragover="
+                  settings.enableFavoritesDragAndDrop &&
+                  item.id !== selectedCategory?.id &&
+                  handleFavoriteDragOver(item.id, $event)
+                "
+                @drop="
+                  settings.enableFavoritesDragAndDrop && handleFavoriteFolderDrop(item, $event)
+                "
               >
                 <button
+                  type="button"
                   class="category-nav-item category-nav-item--folder"
                   :class="{
+                    'category-nav-item--reserve-more':
+                      !isManagingFolder && item.id === defaultFolderId,
                     active: !isManagingFolder && selectedCategory?.id === item.id,
                     selected: isManagingFolder && selectedFolderIds.includes(item.id),
                     locked: isManagingFolder && item.id === defaultFolderId,
                   }"
+                  :aria-current="
+                    !isManagingFolder && selectedCategory?.id === item.id ? 'true' : undefined
+                  "
+                  :aria-disabled="
+                    isManagingFolder && item.id === defaultFolderId ? 'true' : undefined
+                  "
                   :disabled="isFullPageLoading"
                   @click="handleCategoryItemClick(item)"
                 >
                   <span
                     v-if="isManagingFolder"
                     class="category-icon"
-                    :class="item.id === defaultFolderId
-                      ? 'i-tabler:lock'
-                      : (selectedFolderIds.includes(item.id) ? 'i-tabler:checkbox' : 'i-tabler:square')"
+                    :class="
+                      item.id === defaultFolderId
+                        ? 'i-tabler:lock'
+                        : selectedFolderIds.includes(item.id)
+                          ? 'i-tabler:checkbox'
+                          : 'i-tabler:square'
+                    "
                   />
                   <span
                     v-else
@@ -1732,34 +1973,40 @@ function transformFavoriteArticle(item: FavoriteArticle) {
                   />
                   <span class="category-title">{{ item.title }}</span>
                   <Tooltip
-                    :content="isFavoriteFolderPrivate(item) ? t('favorites.folder_private') : t('favorites.folder_public')"
+                    :content="
+                      isFavoriteFolderPrivate(item)
+                        ? t('favorites.folder_private')
+                        : t('favorites.folder_public')
+                    "
                     placement="left"
                     type="dark"
                   >
                     <span
                       class="category-visibility"
                       :class="isFavoriteFolderPrivate(item) ? 'i-tabler:lock' : 'i-tabler:world'"
-                      :aria-label="isFavoriteFolderPrivate(item) ? t('favorites.folder_private') : t('favorites.folder_public')"
+                      :aria-label="
+                        isFavoriteFolderPrivate(item)
+                          ? t('favorites.folder_private')
+                          : t('favorites.folder_public')
+                      "
                     />
                   </Tooltip>
                   <span class="category-count">{{ item.media_count }}</span>
                 </button>
                 <button
                   v-if="!isManagingFolder && item.id !== defaultFolderId"
+                  type="button"
                   class="item-more-btn"
                   :disabled="isFullPageLoading"
                   :aria-label="t('favorites.sidebar_manage')"
                   aria-haspopup="menu"
-                  :aria-expanded="itemMenuTarget?.type === 'folder' && itemMenuTarget.id === item.id"
+                  :aria-expanded="
+                    itemMenuTarget?.type === 'folder' && itemMenuTarget.id === item.id
+                  "
                   @click.prevent.stop="openItemMenu('folder', item.id, $event)"
                 >
                   <span i-mingcute:more-2-line />
                 </button>
-                <span
-                  v-else-if="!isManagingFolder"
-                  class="item-more-placeholder"
-                  aria-hidden="true"
-                />
               </li>
             </ul>
 
@@ -1775,18 +2022,24 @@ function transformFavoriteArticle(item: FavoriteArticle) {
                 }"
               >
                 <button
+                  type="button"
                   class="category-nav-item"
                   :class="{
                     active: !isManagingSeason && selectedSeason?.id === item.id,
                     selected: isManagingSeason && selectedSeasonIds.includes(item.id),
                   }"
+                  :aria-current="
+                    !isManagingSeason && selectedSeason?.id === item.id ? 'true' : undefined
+                  "
                   :disabled="isFullPageLoading"
                   @click="handleSeasonItemClick(item)"
                 >
                   <span
                     v-if="isManagingSeason"
                     class="category-icon"
-                    :class="selectedSeasonIds.includes(item.id) ? 'i-tabler:checkbox' : 'i-tabler:square'"
+                    :class="
+                      selectedSeasonIds.includes(item.id) ? 'i-tabler:checkbox' : 'i-tabler:square'
+                    "
                   />
                   <span v-else class="category-icon" i-tabler:stack-2 />
                   <span class="category-title">{{ item.title }}</span>
@@ -1794,11 +2047,14 @@ function transformFavoriteArticle(item: FavoriteArticle) {
                 </button>
                 <button
                   v-if="!isManagingSeason"
+                  type="button"
                   class="item-more-btn"
                   :disabled="isFullPageLoading"
                   :aria-label="t('favorites.sidebar_manage')"
                   aria-haspopup="menu"
-                  :aria-expanded="itemMenuTarget?.type === 'season' && itemMenuTarget.id === item.id"
+                  :aria-expanded="
+                    itemMenuTarget?.type === 'season' && itemMenuTarget.id === item.id
+                  "
                   @click.prevent.stop="openItemMenu('season', item.id, $event)"
                 >
                   <span i-mingcute:more-2-line />
@@ -1998,9 +2254,6 @@ function transformFavoriteArticle(item: FavoriteArticle) {
   --bew-segment-item-current-color: var(--favorites-sidebar-active-text);
   --bew-segment-item-active-bg: var(--favorites-sidebar-active);
   --bew-segment-item-active-shadow: none;
-  --bew-liquid-indicator-radius: var(--bew-radius-sm);
-  --bew-liquid-indicator-bg: var(--favorites-sidebar-active);
-  --bew-liquid-indicator-shadow: none;
   --bew-segment-item-focus-ring-color: var(--bew-theme-color-80);
 
   flex: 1 1 auto;
@@ -2010,8 +2263,6 @@ function transformFavoriteArticle(item: FavoriteArticle) {
 .favorites-sidebar-panel--cover .favorite-view-control {
   --bew-segment-item-active-bg: var(--bew-segment-item-active-bg-white);
   --bew-segment-item-active-shadow: var(--bew-segment-item-active-shadow-white);
-  --bew-liquid-indicator-bg: var(--bew-segment-item-active-bg-white);
-  --bew-liquid-indicator-shadow: var(--bew-segment-item-active-shadow-white);
   --bew-segment-item-focus-ring-color: rgba(255, 255, 255, 0.72);
   text-shadow: 0 1px 6px rgba(0, 0, 0, 0.24);
 }
@@ -2143,7 +2394,7 @@ function transformFavoriteArticle(item: FavoriteArticle) {
 
 .category-item {
   display: flex;
-  align-items: center;
+  align-items: stretch;
   width: 100%;
   border-radius: var(--bew-interactive-radius);
   transition:
@@ -2180,17 +2431,14 @@ function transformFavoriteArticle(item: FavoriteArticle) {
   opacity: 0.5;
 }
 
-.item-more-btn,
-.item-more-placeholder {
-  flex: 0 0 auto;
-  width: var(--bew-control-item-height);
-  height: var(--bew-control-item-height);
-  margin-right: var(--bew-space-1);
-}
-
 .item-more-btn {
   display: grid;
   place-items: center;
+  flex: 0 0 auto;
+  align-self: center;
+  width: var(--bew-control-item-height);
+  height: var(--bew-control-item-height);
+  margin-right: var(--bew-space-1);
   padding: 0;
   overflow: hidden;
   color: var(--favorites-sidebar-text-subtle);
@@ -2220,8 +2468,8 @@ function transformFavoriteArticle(item: FavoriteArticle) {
   gap: var(--bew-space-2);
   align-items: center;
   width: 100%;
-  min-height: var(--bew-control-height);
-  padding: 0 var(--bew-space-3);
+  min-height: 40px;
+  padding: var(--bew-space-2) var(--bew-space-3);
   color: var(--favorites-sidebar-text-muted);
   font-size: var(--bew-font-size-control);
   font-weight: var(--bew-font-weight-medium);
@@ -2230,6 +2478,11 @@ function transformFavoriteArticle(item: FavoriteArticle) {
   border: 0;
   border-radius: var(--bew-interactive-radius);
   background: transparent;
+}
+
+.category-nav-item--reserve-more {
+  // 默认收藏夹无更多菜单按钮，将对齐留白吸收到主按钮右侧内边距，让整行宽度均可点击。
+  padding-right: calc(var(--bew-space-3) + var(--bew-control-item-height) + var(--bew-space-1));
 }
 
 .category-nav-item {
@@ -2335,6 +2588,7 @@ function transformFavoriteArticle(item: FavoriteArticle) {
 }
 
 .favorites-toolbar {
+  position: relative;
   display: flex;
   gap: var(--bew-space-2);
   align-items: center;
@@ -2344,9 +2598,19 @@ function transformFavoriteArticle(item: FavoriteArticle) {
   width: 100%;
   max-width: 100%;
   margin: var(--bew-space-3) 0;
+
+  // 搜索组与批量组在同一槽位交叉淡入淡出：离场一侧脱离文档流，
+  // 布局自第一帧起就由进场一侧决定，右侧开关按钮始终不移动，
+  // 避免批量操作先出现在右侧再跳回左侧的两段式闪现。
+  .fade-leave-active {
+    position: absolute;
+    top: 0;
+    left: 0;
+  }
 }
 
 .toolbar-search-group,
+.toolbar-batch-group,
 .toolbar-action-group {
   display: flex;
   flex-wrap: wrap;

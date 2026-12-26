@@ -3,13 +3,23 @@ import type { ThreePointV2 } from '~/models/video/appForYou'
 /** Data-only interaction state survives offscreen card recycling. */
 export interface VideoCardState {
   removed: boolean
-  selectedDislikeOpt?: { reasonId?: number, feedbackId?: number }
   videoCurrentTime: number | null
-  resolvedWatchLaterAid?: number
 }
 
 export function createVideoCardState(): VideoCardState {
   return { removed: false, videoCurrentTime: null }
+}
+
+/**
+ * 由页面持有的移除遮罩：移除后卡片保留在原位，显示「还原」用于重新加回，
+ * 并可选提供右上角「收起」以移出本地占位卡片。
+ */
+export interface VideoCardRemovedState {
+  message: string
+  pending?: boolean
+  onUndo?: () => void
+  /** 收起已移除的占位卡片（条目已从服务器删除，纯本地操作） */
+  onDismiss?: () => void
 }
 
 export interface Video {
@@ -35,6 +45,8 @@ export interface Video {
   likeStr?: string
 
   publishedTimestamp?: number
+  /** 收藏时间戳（Unix 秒）；仅收藏页在存在有效收藏时间时传入。 */
+  favoriteTimestamp?: number
   capsuleText?: string
 
   bvid?: string
@@ -57,7 +69,7 @@ export interface Video {
   tag?: string | string[]
   /** Real content tags exposed on search-result pages; clicking these starts a search. */
   searchableTags?: string[]
-  /** Searchable video partition name from APIs, such as `typename` in search results. */
+  /** Searchable video partition name from APIs, such as `tname`, `typename` or history `tag_name`. */
   category?: string
   rank?: number
   type?: 'horizontal' | 'vertical' | 'bangumi' | 'ketang'

@@ -6,7 +6,9 @@ import { useHomeTabState } from '~/composables/useHomeTabState'
 import type { GridLayoutType } from '~/logic'
 import type { DataItem as MomentItem, MomentResult } from '~/models/moment/moment'
 import api from '~/utils/api'
+import type { ApiErrorReportSource } from '~/utils/apiDiagnostics'
 import { decodeHtmlEntities } from '~/utils/htmlDecode'
+import { resolveMomentAuthor } from '~/utils/momentAuthor'
 
 interface VideoElement {
   uniqueId: string
@@ -25,53 +27,58 @@ const emit = defineEmits<{
 
 const tabState = useHomeTabState({ retainedFields: [] })
 const isLoading = ref<boolean>(false)
-const videoList = tabState.ref<VideoElement[]>('videoList', [])
+const videoList = tabState.shallowRef<VideoElement[]>('videoList', [])
 const needToLoginFirst = tabState.ref<boolean>('needToLoginFirst', false)
 const offset = tabState.ref<string>('offset', '')
 const updateBaseline = tabState.ref<string>('updateBaseline', '')
 const noMoreContent = tabState.ref<boolean>('noMoreContent', false)
-const noMoreContentWarning = tabState.ref<boolean>('noMoreContentWarning', false)
+const requestFailed = tabState.ref<boolean>('requestFailed', false)
+const errorReportSource: ApiErrorReportSource = { scene: '追番追剧', queries: ['getMoments'] }
 const hasLoaded = tabState.ref<boolean>('hasLoaded', false)
 const { handleReachBottom, handlePageRefresh } = useBewlyApp()
+// 刷新会作废仍在进行的加载更多，避免旧页拼进新列表后重复请求同一页、产生重复卡片。
+let requestVersion = 0
 
 onMounted(() => {
   initPageAction()
-  if (!tabState.restored)
-    void initData()
-  else if (!hasLoaded.value)
-    void getData()
+  if (!tabState.restored) void initData()
+  else if (!hasLoaded.value) void getData()
 })
 
 async function initData() {
-  if (!tabState.isCurrent())
-    return
+  if (!tabState.isCurrent()) return
 
+  const version = ++requestVersion
   needToLoginFirst.value = false
   offset.value = ''
   updateBaseline.value = ''
   videoList.value = []
   noMoreContent.value = false
-  noMoreContentWarning.value = false
+  requestFailed.value = false
   hasLoaded.value = false
 
-  await getData()
+  await getData(version)
+}
+
+function isRequestCurrent(version: number) {
+  return tabState.isCurrent() && version === requestVersion
 }
 
 // 数据转换函数：将原始数据转换为 VideoCard 所需的显示格式
 function transformSubscribedSeriesVideo(item: VideoElement): Video | undefined {
-  if (!item.item)
-    return undefined
+  if (!item.item) return undefined
 
   const momentItem = item.item
+  const resolvedAuthor = resolveMomentAuthor(momentItem)
   return {
     id: momentItem.modules.module_author.mid,
     title: decodeHtmlEntities(`${momentItem.modules.module_dynamic.major.pgc?.title}`),
     cover: `${momentItem.modules.module_dynamic.major.pgc?.cover}`,
     author: {
       name: decodeHtmlEntities(momentItem.modules.module_author.name),
-      authorUrl: momentItem.modules.module_author.jump_url,
+      authorUrl: resolvedAuthor.url || undefined,
       authorFace: momentItem.modules.module_author.face,
-      mid: momentItem.modules.module_author.mid,
+      mid: resolvedAuthor.userMid,
     },
     viewStr: momentItem.modules.module_dynamic.major.pgc?.stat.play,
     danmakuStr: momentItem.modules.module_dynamic.major.pgc?.stat.danmaku,
@@ -82,9 +89,8 @@ function transformSubscribedSeriesVideo(item: VideoElement): Video | undefined {
   }
 }
 
-async function getData() {
-  if (!tabState.isCurrent())
-    return
+async function getData(version = requestVersion) {
+  if (!isRequestCurrent(version)) return
 
   emit('beforeLoading')
   isLoading.value = true
@@ -93,18 +99,17 @@ async function getData() {
   try {
     // 初次加载时多加载几批确保有足够内容
     for (let i = 0; i < 3 && !noMoreContent.value; i++) {
-      if (!tabState.isCurrent())
-        return
+      if (!isRequestCurrent(version)) return
 
-      loaded = await getSubscribedSeriesVideos() || loaded
-      if (!tabState.isCurrent())
-        return
+      loaded = (await getSubscribedSeriesVideos(version)) || loaded
+      if (!isRequestCurrent(version)) return
     }
-    if (tabState.isCurrent() && loaded)
-      hasLoaded.value = true
-  }
-  finally {
-    if (tabState.isCurrent()) {
+    if (isRequestCurrent(version)) {
+      requestFailed.value = !loaded
+      hasLoaded.value ||= loaded
+    }
+  } finally {
+    if (isRequestCurrent(version)) {
       isLoading.value = false
       emit('afterLoading')
     }
@@ -117,31 +122,26 @@ function initPageAction() {
 }
 
 async function reachBottomHandler() {
-  if (!tabState.isCurrent() || isLoading.value)
-    return
-  if (noMoreContent.value) {
-    noMoreContentWarning.value = true
-    return
-  }
+  if (!tabState.isCurrent() || isLoading.value || noMoreContent.value) return
 
   await handleLoadMore()
 }
 
 async function refreshHandler() {
-  if (!tabState.isCurrent() || isLoading.value)
-    return
+  if (!tabState.isCurrent() || isLoading.value) return
 
   await initData()
 }
 
-async function getSubscribedSeriesVideos(): Promise<boolean> {
-  if (noMoreContent.value)
-    return true
+async function getSubscribedSeriesVideos(version: number): Promise<boolean> {
+  if (noMoreContent.value) return true
 
   if (offset.value === '0') {
     noMoreContent.value = true
     return true
   }
+
+  const previousOffset = offset.value
 
   try {
     const response: MomentResult = await api.moment.getMoments({
@@ -150,8 +150,7 @@ async function getSubscribedSeriesVideos(): Promise<boolean> {
       update_baseline: updateBaseline.value,
     })
 
-    if (!tabState.isCurrent())
-      return false
+    if (!isRequestCurrent(version)) return false
 
     if (response.code === -101) {
       noMoreContent.value = true
@@ -159,22 +158,42 @@ async function getSubscribedSeriesVideos(): Promise<boolean> {
       return true
     }
 
-    if (response.code !== 0)
-      return false
+    if (response.code !== 0) return false
 
-    offset.value = response.data.offset
+    const nextOffset = response.data.offset
+    offset.value = nextOffset
     updateBaseline.value = response.data.update_baseline
 
-    const newItems = response.data.items.map((item: MomentItem) => ({
-      uniqueId: `${item.id_str}`,
-      item,
-      displayData: transformSubscribedSeriesVideo({ uniqueId: `${item.id_str}`, item }),
-    }))
+    const items = response.data.items ?? []
+    const seenIds = new Set(videoList.value.map((video) => video.uniqueId))
+    const newItems = items.flatMap((item: MomentItem) => {
+      const uniqueId = `${item.id_str}`
+      if (seenIds.has(uniqueId)) return []
+      seenIds.add(uniqueId)
+      return [
+        {
+          uniqueId,
+          item,
+          displayData: transformSubscribedSeriesVideo({ uniqueId, item }),
+        },
+      ]
+    })
 
-    videoList.value = [...videoList.value, ...newItems]
+    if (newItems.length > 0) {
+      videoList.value = [...videoList.value, ...newItems]
+    }
+
+    if (
+      items.length === 0 ||
+      response.data.has_more === false ||
+      !nextOffset ||
+      nextOffset === '0' ||
+      nextOffset === previousOffset
+    ) {
+      noMoreContent.value = true
+    }
     return true
-  }
-  catch {
+  } catch {
     // 忽略错误
     return false
   }
@@ -182,18 +201,18 @@ async function getSubscribedSeriesVideos(): Promise<boolean> {
 
 // 供 VideoCardGrid 预加载调用的函数
 async function handleLoadMore() {
-  if (!tabState.isCurrent() || isLoading.value || noMoreContent.value)
-    return
+  if (!tabState.isCurrent() || isLoading.value || noMoreContent.value) return
 
+  const version = requestVersion
   isLoading.value = true
   try {
-    const loaded = await getSubscribedSeriesVideos()
-    if (tabState.isCurrent() && loaded)
-      hasLoaded.value = true
-  }
-  finally {
-    if (tabState.isCurrent())
-      isLoading.value = false
+    const loaded = await getSubscribedSeriesVideos(version)
+    if (isRequestCurrent(version)) {
+      requestFailed.value = !loaded
+      hasLoaded.value ||= loaded
+    }
+  } finally {
+    if (isRequestCurrent(version)) isLoading.value = false
   }
 }
 
@@ -202,13 +221,19 @@ function jumpToLoginPage() {
 }
 
 onBeforeUnmount(() => {
-  if (handleReachBottom.value === reachBottomHandler)
-    handleReachBottom.value = undefined
-  if (handlePageRefresh.value === refreshHandler)
-    handlePageRefresh.value = undefined
+  if (handleReachBottom.value === reachBottomHandler) handleReachBottom.value = undefined
+  if (handlePageRefresh.value === refreshHandler) handlePageRefresh.value = undefined
 })
 
 defineExpose({ initData })
+
+function getItemDisplayData(item: VideoElement) {
+  return item.displayData
+}
+
+function getItemKey(item: VideoElement) {
+  return item.uniqueId
+}
 </script>
 
 <template>
@@ -217,10 +242,12 @@ defineExpose({ initData })
       :items="videoList"
       :grid-layout="gridLayout"
       :loading="isLoading"
-      :no-more-content="noMoreContentWarning"
+      :no-more-content="noMoreContent"
       :need-to-login-first="needToLoginFirst"
-      :transform-item="(item: VideoElement) => item.displayData"
-      :get-item-key="(item: VideoElement) => item.uniqueId"
+      :request-failed="requestFailed"
+      :error-report-source="errorReportSource"
+      :transform-item="getItemDisplayData"
+      :get-item-key="getItemKey"
       video-type="bangumi"
       :show-watcher-later="true"
       @refresh="initData"

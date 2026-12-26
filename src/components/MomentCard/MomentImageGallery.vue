@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { useEventListener, useResizeObserver } from '@vueuse/core'
 import type { CSSProperties } from 'vue'
+import { useI18n } from 'vue-i18n'
 
 import {
   computeMultiImageGalleryHeight,
@@ -20,17 +21,14 @@ interface Props {
   containerWidth?: number
 }
 
-const {
-  images,
-  imageRatios,
-  altPrefix,
-  containerWidth = 0,
-} = defineProps<Props>()
+const { images, imageRatios, altPrefix, containerWidth = 0 } = defineProps<Props>()
 
 const emit = defineEmits<{
   coverLoad: [event: Event]
   preview: [urls: string[], index: number, trigger: HTMLElement | null]
 }>()
+
+const { t } = useI18n()
 
 const rootRef = ref<HTMLElement | null>(null)
 const trackRef = ref<HTMLElement | null>(null)
@@ -39,13 +37,12 @@ const loadedRatios = ref<Array<number | undefined>>([])
 const canScrollLeft = ref(false)
 const canScrollRight = ref(false)
 
-const previewUrls = computed(() => images.map(url => getMomentOriginalImageUrl(url)))
+const previewUrls = computed(() => images.map((url) => getMomentOriginalImageUrl(url)))
 
 const resolvedRatios = computed(() =>
   images.map((_, index) => {
     const fromProp = imageRatios?.[index]
-    if (isUsableImageRatio(fromProp))
-      return fromProp
+    if (isUsableImageRatio(fromProp)) return fromProp
     const loaded = loadedRatios.value[index]
     return isUsableImageRatio(loaded) ? loaded : undefined
   }),
@@ -68,6 +65,9 @@ const DRAG_THRESHOLD_PX = 8
 const pointerDrag = {
   id: -1,
   startX: 0,
+  startY: 0,
+  lastX: 0,
+  lastY: 0,
   startScroll: 0,
   active: false,
 }
@@ -85,8 +85,7 @@ function isLongThumbnail(index: number) {
 
 function getImageStyle(index: number): CSSProperties | undefined {
   const displayRatio = getClampedThumbnailRatio(getImageRatio(index))
-  if (!displayRatio)
-    return undefined
+  if (!displayRatio) return undefined
   return {
     aspectRatio: String(displayRatio),
     width: `calc(var(--moment-gallery-height, ${MULTI_IMAGE_GALLERY_MAX_HEIGHT}px) * ${displayRatio})`,
@@ -94,7 +93,10 @@ function getImageStyle(index: number): CSSProperties | undefined {
 }
 
 function getImageSrc(url: string, index: number) {
-  return getMomentThumbnailUrl(url, getMultiImageThumbnailWidth(getImageRatio(index), galleryHeight.value))
+  return getMomentThumbnailUrl(
+    url,
+    getMultiImageThumbnailWidth(getImageRatio(index), galleryHeight.value),
+  )
 }
 
 function updateScrollState() {
@@ -117,8 +119,7 @@ function updateScrollState() {
 }
 
 function scheduleScrollState() {
-  if (scrollStateFrame)
-    return
+  if (scrollStateFrame) return
   scrollStateFrame = window.requestAnimationFrame(() => {
     scrollStateFrame = 0
     updateScrollState()
@@ -127,17 +128,16 @@ function scheduleScrollState() {
 
 function scrollToImage(direction: -1 | 1) {
   const track = trackRef.value
-  if (!track)
-    return
+  if (!track) return
 
   const items = Array.from(track.querySelectorAll<HTMLElement>('[data-gallery-item]'))
-  if (!items.length)
-    return
+  if (!items.length) return
 
   const current = track.scrollLeft
-  const target = direction > 0
-    ? items.find(item => item.offsetLeft > current + 8)
-    : [...items].reverse().find(item => item.offsetLeft < current - 8)
+  const target =
+    direction > 0
+      ? items.find((item) => item.offsetLeft > current + 8)
+      : [...items].reverse().find((item) => item.offsetLeft < current - 8)
 
   track.scrollTo({
     left: target ? target.offsetLeft : current + direction * Math.max(track.clientWidth * 0.8, 1),
@@ -148,8 +148,7 @@ function scrollToImage(direction: -1 | 1) {
 function handleNavClick(event: MouseEvent, direction: -1 | 1) {
   event.preventDefault()
   event.stopPropagation()
-  if ((direction < 0 && !canScrollLeft.value) || (direction > 0 && !canScrollRight.value))
-    return
+  if ((direction < 0 && !canScrollLeft.value) || (direction > 0 && !canScrollRight.value)) return
   scrollToImage(direction)
 }
 
@@ -180,36 +179,33 @@ function handleCoverLoad(event: Event, index: number) {
       loadedRatios.value = next
     }
   }
-  if (index === 0)
-    emit('coverLoad', event)
+  if (index === 0) emit('coverLoad', event)
   scheduleScrollState()
 }
 
 function handlePointerDown(event: PointerEvent) {
-  if (isSingleImage.value || event.pointerType !== 'mouse' || event.button !== 0)
-    return
+  if (isSingleImage.value || event.pointerType !== 'mouse' || event.button !== 0) return
   const track = trackRef.value
-  if (!track)
-    return
+  if (!track) return
 
   pointerDrag.id = event.pointerId
-  pointerDrag.startX = event.clientX
+  pointerDrag.startX = pointerDrag.lastX = event.clientX
+  pointerDrag.startY = pointerDrag.lastY = event.clientY
   pointerDrag.startScroll = track.scrollLeft
   pointerDrag.active = false
   suppressImageClick = false
 }
 
 function handlePointerMove(event: PointerEvent) {
-  if (event.pointerId !== pointerDrag.id)
-    return
+  if (event.pointerId !== pointerDrag.id) return
   const track = trackRef.value
-  if (!track)
-    return
+  if (!track) return
 
+  pointerDrag.lastX = event.clientX
+  pointerDrag.lastY = event.clientY
   const dx = event.clientX - pointerDrag.startX
   if (!pointerDrag.active) {
-    if (Math.abs(dx) < DRAG_THRESHOLD_PX)
-      return
+    if (Math.abs(dx) < DRAG_THRESHOLD_PX) return
     pointerDrag.active = true
     suppressImageClick = true
     rootRef.value?.classList.add('moment-image-gallery--dragging')
@@ -220,8 +216,7 @@ function handlePointerMove(event: PointerEvent) {
 }
 
 function endPointerDrag(event: PointerEvent) {
-  if (event.pointerId !== pointerDrag.id)
-    return
+  if (event.pointerId !== pointerDrag.id) return
   const track = trackRef.value
   if (pointerDrag.active && track?.hasPointerCapture(event.pointerId))
     track.releasePointerCapture(event.pointerId)
@@ -236,13 +231,21 @@ function endPointerDrag(event: PointerEvent) {
   }
 }
 
+// 原生拖拽一旦开始就会取消指针事件：列表可滚动时横向手势留给翻页，其余方向才拖出图片。
+function handleImageDragStart(event: DragEvent) {
+  // 鼠标一步移出列表时收不到 pointermove，位移为 0，此时不算横向
+  const isHorizontal =
+    Math.abs(pointerDrag.lastX - pointerDrag.startX) >
+    Math.abs(pointerDrag.lastY - pointerDrag.startY)
+  if (isHorizontal && (canScrollLeft.value || canScrollRight.value)) event.preventDefault()
+}
+
 function handleTrackKeydown(event: KeyboardEvent) {
   if (event.key === 'ArrowRight' && canScrollRight.value) {
     event.preventDefault()
     event.stopPropagation()
     scrollToImage(1)
-  }
-  else if (event.key === 'ArrowLeft' && canScrollLeft.value) {
+  } else if (event.key === 'ArrowLeft' && canScrollLeft.value) {
     event.preventDefault()
     event.stopPropagation()
     scrollToImage(-1)
@@ -251,8 +254,7 @@ function handleTrackKeydown(event: KeyboardEvent) {
 
 useResizeObserver(rootRef, (entries) => {
   const width = entries[0]?.contentRect.width || 0
-  if (width > 0 && Math.abs(width - measuredWidth.value) > 0.5)
-    measuredWidth.value = width
+  if (width > 0 && Math.abs(width - measuredWidth.value) > 0.5) measuredWidth.value = width
   scheduleScrollState()
 })
 
@@ -271,8 +273,7 @@ watch(
 
 onMounted(updateScrollState)
 onBeforeUnmount(() => {
-  if (scrollStateFrame)
-    window.cancelAnimationFrame(scrollStateFrame)
+  if (scrollStateFrame) window.cancelAnimationFrame(scrollStateFrame)
 })
 </script>
 
@@ -288,7 +289,7 @@ onBeforeUnmount(() => {
       ref="trackRef"
       class="moment-image-gallery__track"
       role="region"
-      :aria-label="`${altPrefix}，可横向滑动查看`"
+      :aria-label="t('moment_card.gallery_region', { images: altPrefix })"
     >
       <button
         v-for="(image, imageIndex) in images"
@@ -299,7 +300,7 @@ onBeforeUnmount(() => {
         :class="{
           'moment-image-gallery__item--unknown-ratio': !getImageRatio(imageIndex),
         }"
-        :aria-label="`查看 ${altPrefix} ${imageIndex + 1}`"
+        :aria-label="t('moment_card.view_image', { images: altPrefix, index: imageIndex + 1 })"
         :style="getImageStyle(imageIndex)"
         draggable="false"
         @click="handleImageClick($event, imageIndex)"
@@ -309,12 +310,12 @@ onBeforeUnmount(() => {
           :class="{ 'moment-image-gallery__image--long': isLongThumbnail(imageIndex) }"
           :src="getImageSrc(image, imageIndex)"
           :alt="`${altPrefix} ${imageIndex + 1}`"
-          draggable="false"
           loading="eager"
           :fetchpriority="imageIndex < 3 ? 'auto' : 'low'"
           decoding="async"
           @load="handleCoverLoad($event, imageIndex)"
-        >
+          @dragstart="handleImageDragStart"
+        />
       </button>
     </div>
 
@@ -324,7 +325,7 @@ onBeforeUnmount(() => {
       :class="{ 'is-enabled': canScrollLeft }"
       :tabindex="canScrollLeft ? 0 : -1"
       :aria-hidden="!canScrollLeft"
-      aria-label="上一张图片"
+      :aria-label="t('moments.previous_image')"
       @click="handleNavClick($event, -1)"
     >
       <span i-mingcute:left-line aria-hidden="true" />
@@ -335,7 +336,7 @@ onBeforeUnmount(() => {
       :class="{ 'is-enabled': canScrollRight }"
       :tabindex="canScrollRight ? 0 : -1"
       :aria-hidden="!canScrollRight"
-      aria-label="下一张图片"
+      :aria-label="t('moments.next_image')"
       @click="handleNavClick($event, 1)"
     >
       <span i-mingcute:right-line aria-hidden="true" />
@@ -410,7 +411,6 @@ onBeforeUnmount(() => {
   object-fit: cover;
   object-position: center;
   user-select: none;
-  -webkit-user-drag: none;
 }
 
 .moment-image-gallery__image--long {
@@ -439,7 +439,7 @@ onBeforeUnmount(() => {
   border-radius: var(--bew-radius-full);
   place-items: center;
   color: #fff;
-  background: rgb(15 20 25 / 72%);
+  background: var(--bew-media-button-bg);
   box-shadow:
     0 0 0 1px rgb(255 255 255 / 12%),
     0 4px 12px rgb(0 0 0 / 28%);
@@ -477,7 +477,7 @@ onBeforeUnmount(() => {
 }
 
 .moment-image-gallery__nav:hover {
-  background: rgb(15 20 25 / 88%);
+  background: var(--bew-media-button-bg-hover);
 }
 
 .moment-image-gallery__nav:active {

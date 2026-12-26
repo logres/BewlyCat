@@ -5,6 +5,7 @@ interface Props {
   type?: 'text' | 'password' | 'email' | 'number'
   min?: number
   max?: number
+  step?: number
   placeholder?: string
   ariaLabel?: string
 }
@@ -17,18 +18,14 @@ const modelValue = defineModel<string | number>()
 const inputRef = ref<HTMLInputElement | null>(null)
 
 const height = computed(() => {
-  if (props.size === 'small')
-    return '28px'
-  if (props.size === 'medium')
-    return 'var(--bew-control-height)'
-  if (props.size === 'large')
-    return '40px'
+  if (props.size === 'small') return '28px'
+  if (props.size === 'medium') return 'var(--bew-control-height)'
+  if (props.size === 'large') return '40px'
   return 'var(--bew-control-height)'
 })
 
 const padding = computed(() => {
-  if (props.size === 'small')
-    return '0 var(--bew-space-2)'
+  if (props.size === 'small') return '0 var(--bew-space-2)'
   return '0 var(--bew-space-3)'
 })
 
@@ -46,8 +43,9 @@ defineExpose({ focus })
     :style="{ height, padding }"
     focus-within:ring="2px $bew-theme-color"
     p="x-4"
-    rounded="$bew-interactive-radius" transition="border-color duration-300, background-color duration-300, box-shadow duration-300"
-    bg="$bew-fill-1" flex="~ gap-2"
+    rounded="$bew-interactive-radius"
+    bg="$bew-fill-1"
+    flex="~ gap-2"
   >
     <div v-if="$slots.prefix" class="prefix">
       <div>
@@ -62,13 +60,18 @@ defineExpose({ focus })
       :type="type"
       :min="min"
       :max="max"
+      :step="step"
       :placeholder="placeholder"
       :aria-label="ariaLabel"
-      w-inherit min-w-0 h-inherit
-      outline-none flex-1 bg-transparent
+      w-inherit
+      min-w-0
+      h-inherit
+      outline-none
+      flex-1
+      bg-transparent
       @keydown.enter="$emit('enter')"
       @blur="$emit('blur')"
-    >
+    />
 
     <div v-if="$slots.suffix" class="suffix">
       <div>
@@ -79,9 +82,16 @@ defineExpose({ focus })
 </template>
 
 <style lang="scss" scoped>
+.b-input {
+  transition:
+    border-color var(--bew-duration-normal) var(--bew-ease-standard),
+    background-color var(--bew-duration-normal) var(--bew-ease-standard),
+    box-shadow var(--bew-duration-normal) var(--bew-ease-standard);
+}
+
 .prefix,
 .suffix {
-  --uno: "flex items-center";
+  --uno: 'flex items-center';
 }
 
 .b-input input {

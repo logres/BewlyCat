@@ -4,10 +4,17 @@ import VideoCardGrid from '~/components/VideoCardGrid.vue'
 import { useBewlyApp } from '~/composables/useAppProvider'
 import { useHomeTabState } from '~/composables/useHomeTabState'
 import type { GridLayoutType } from '~/logic'
-import { settings } from '~/logic'
-import type { PopularSeriesItem, PopularSeriesListResult, PopularSeriesOneResult, PopularSeriesVideoItem } from '~/models/video/popularSeries'
+import type {
+  PopularSeriesItem,
+  PopularSeriesListResult,
+  PopularSeriesOneResult,
+  PopularSeriesVideoItem,
+} from '~/models/video/popularSeries'
 import api from '~/utils/api'
+import type { ApiErrorReportSource } from '~/utils/apiDiagnostics'
 import { decodeHtmlEntities } from '~/utils/htmlDecode'
+
+import { getHomeContentScrollTop } from '../homeScroll'
 
 interface VideoElement extends PopularSeriesVideoItem {
   displayData?: Video
@@ -23,15 +30,23 @@ const emit = defineEmits<{
   (e: 'afterLoading'): void
 }>()
 
-const { handleBackToTop, handleReachBottom, handlePageRefresh, mainAppRef } = useBewlyApp()
+const { handleScrollJump, handleReachBottom, handlePageRefresh, mainAppRef } = useBewlyApp()
 const tabState = useHomeTabState({ retainedFields: ['activatedSeriesNumber', 'searchQuery'] })
 
 const seriesList = tabState.ref<PopularSeriesItem[]>('seriesList', [])
 const activatedSeries = ref<PopularSeriesItem | null>(null)
 const restoredSeriesNumber = tabState.take<number | undefined>('activatedSeriesNumber', undefined)
-tabState.capture('activatedSeriesNumber', () => activatedSeries.value?.number ?? restoredSeriesNumber)
-const videoList = tabState.ref<VideoElement[]>('videoList', [])
+tabState.capture(
+  'activatedSeriesNumber',
+  () => activatedSeries.value?.number ?? restoredSeriesNumber,
+)
+const videoList = tabState.shallowRef<VideoElement[]>('videoList', [])
 const noMoreContent = tabState.ref<boolean>('noMoreContent', true) // 每周必看没有分页
+const requestFailed = tabState.ref<boolean>('requestFailed', false)
+const errorReportSource: ApiErrorReportSource = {
+  scene: '每周必看',
+  queries: ['getPopularSeriesList', 'getPopularSeriesOne'],
+}
 const hasLoaded = tabState.ref<boolean>('hasLoaded', false)
 const isLoading = ref<boolean>(!tabState.restored || !hasLoaded.value)
 
@@ -47,27 +62,29 @@ const filteredSeriesList = computed(() => {
     return seriesList.value
   }
   const query = searchQuery.value.toLowerCase()
-  return seriesList.value.filter(item =>
-    (item.name || `第${item.number}期`).toLowerCase().includes(query)
-    || String(item.number).includes(query),
+  return seriesList.value.filter(
+    (item) =>
+      (item.name || `第${item.number}期`).toLowerCase().includes(query) ||
+      String(item.number).includes(query),
   )
 })
 
 function calculatePosition() {
-  if (!containerRef.value)
-    return
+  if (!containerRef.value) return
   const rect = containerRef.value.getBoundingClientRect()
   dropdownPosition.value = {
-    top: rect.bottom + window.scrollY,
-    left: rect.left + window.scrollX,
+    top: rect.bottom,
+    left: rect.left,
     width: rect.width,
   }
 }
 
-watchEffect(() => {
-  if (showDropdown.value)
-    calculatePosition()
-}, { flush: 'pre' })
+watchEffect(
+  () => {
+    if (showDropdown.value) calculatePosition()
+  },
+  { flush: 'pre' },
+)
 
 // 数据转换函数：将原始数据转换为 VideoCard 所需的显示格式
 function transformWeeklyVideo(item: PopularSeriesVideoItem, rank: number): Video {
@@ -88,6 +105,7 @@ function transformWeeklyVideo(item: PopularSeriesVideoItem, rank: number): Video
     likeStr: item.stat?.like_str ?? item.stat?.like,
     publishedTimestamp: item.pubdate,
     bvid: item.bvid,
+    category: item.tname || undefined,
     cid: item.cid,
     rank,
     threePointV2: [],
@@ -108,8 +126,7 @@ onUnmounted(() => {
 
 onBeforeUnmount(() => {
   requestVersion++
-  if (handlePageRefresh.value === refreshHandler)
-    handlePageRefresh.value = undefined
+  if (handlePageRefresh.value === refreshHandler) handlePageRefresh.value = undefined
 })
 
 function initPageAction() {
@@ -118,22 +135,21 @@ function initPageAction() {
 }
 
 async function refreshHandler() {
-  if (!tabState.isCurrent() || isLoading.value)
-    return
+  if (!tabState.isCurrent() || isLoading.value) return
 
-  await initData()
+  await initData(activatedSeries.value?.number)
 }
 
 async function initData(preferredSeriesNumber?: number) {
-  if (!tabState.isCurrent())
-    return
+  if (!tabState.isCurrent()) return
 
   emit('beforeLoading')
   isLoading.value = true
   const version = ++requestVersion
-  videoList.value.length = 0
+  videoList.value = []
   seriesList.value.length = 0
   activatedSeries.value = null
+  requestFailed.value = false
   hasLoaded.value = false
 
   await loadInitialData(version, preferredSeriesNumber)
@@ -142,8 +158,11 @@ async function initData(preferredSeriesNumber?: number) {
 async function loadInitialData(version: number, preferredSeriesNumber?: number) {
   try {
     const res: PopularSeriesListResult = await api.ranking.getPopularSeriesList()
-    if (!isRequestCurrent(version) || res.code !== 0 || !res.data || !Array.isArray(res.data.list))
+    if (!isRequestCurrent(version)) return
+    if (res.code !== 0 || !res.data || !Array.isArray(res.data.list)) {
+      requestFailed.value = true
       return
+    }
 
     // sort by number desc (latest first) if available
     seriesList.value = [...res.data.list].sort((a, b) => (b.number || 0) - (a.number || 0))
@@ -154,19 +173,19 @@ async function loadInitialData(version: number, preferredSeriesNumber?: number) 
 
     // Restore only the issue number against fresh metadata; fall back to latest
     // if that issue is no longer returned by the API.
-    activatedSeries.value = seriesList.value.find(item => item.number === preferredSeriesNumber) ?? seriesList.value[0]
-    if (!isRequestCurrent(version) || !activatedSeries.value)
-      return
+    activatedSeries.value =
+      seriesList.value.find((item) => item.number === preferredSeriesNumber) ?? seriesList.value[0]
+    if (!isRequestCurrent(version) || !activatedSeries.value) return
 
     const selectedNumber = activatedSeries.value.number
     const loaded = await fetchSeriesOne(version, selectedNumber)
-    if (isRequestCurrent(version, selectedNumber) && loaded)
-      hasLoaded.value = true
-  }
-  catch {
-    // 忽略错误
-  }
-  finally {
+    if (isRequestCurrent(version, selectedNumber)) {
+      requestFailed.value = !loaded
+      hasLoaded.value ||= loaded
+    }
+  } catch {
+    if (isRequestCurrent(version)) requestFailed.value = true
+  } finally {
     if (isRequestCurrent(version)) {
       isLoading.value = false
       emit('afterLoading')
@@ -175,21 +194,27 @@ async function loadInitialData(version: number, preferredSeriesNumber?: number) 
 }
 
 function isRequestCurrent(version: number, selectedNumber?: number) {
-  return tabState.isCurrent()
-    && version === requestVersion
-    && (selectedNumber === undefined || activatedSeries.value?.number === selectedNumber)
+  return (
+    tabState.isCurrent() &&
+    version === requestVersion &&
+    (selectedNumber === undefined || activatedSeries.value?.number === selectedNumber)
+  )
 }
 
 async function fetchSeriesOne(version: number, selectedNumber: number): Promise<boolean> {
-  if (!isRequestCurrent(version, selectedNumber))
-    return false
+  if (!isRequestCurrent(version, selectedNumber)) return false
 
   try {
     const res: PopularSeriesOneResult = await api.ranking.getPopularSeriesOne({
       number: selectedNumber,
     })
 
-    if (!isRequestCurrent(version, selectedNumber) || res.code !== 0 || !res.data || !Array.isArray(res.data.list))
+    if (
+      !isRequestCurrent(version, selectedNumber) ||
+      res.code !== 0 ||
+      !res.data ||
+      !Array.isArray(res.data.list)
+    )
       return false
 
     videoList.value = res.data.list.map((item, index) => ({
@@ -197,28 +222,28 @@ async function fetchSeriesOne(version: number, selectedNumber: number): Promise<
       displayData: transformWeeklyVideo(item, index + 1),
     }))
     return true
-  }
-  catch {
+  } catch {
     return false
   }
 }
 
 async function getSeriesOne() {
-  if (!tabState.isCurrent() || !activatedSeries.value)
-    return
+  if (!tabState.isCurrent() || !activatedSeries.value) return
 
   const version = ++requestVersion
   const selectedNumber = activatedSeries.value.number
   emit('beforeLoading')
   isLoading.value = true
   hasLoaded.value = false
-  videoList.value.length = 0
+  requestFailed.value = false
+  videoList.value = []
   try {
     const loaded = await fetchSeriesOne(version, selectedNumber)
-    if (isRequestCurrent(version, selectedNumber) && loaded)
-      hasLoaded.value = true
-  }
-  finally {
+    if (isRequestCurrent(version, selectedNumber)) {
+      requestFailed.value = !loaded
+      hasLoaded.value ||= loaded
+    }
+  } finally {
     if (isRequestCurrent(version, selectedNumber)) {
       isLoading.value = false
       emit('afterLoading')
@@ -227,13 +252,12 @@ async function getSeriesOne() {
 }
 
 function selectSeries(item: PopularSeriesItem) {
-  if (!tabState.isCurrent())
-    return
+  if (!tabState.isCurrent()) return
 
   activatedSeries.value = item
   showDropdown.value = false
   searchQuery.value = ''
-  handleBackToTop(settings.value.useSearchPageModeOnHomePage ? 510 : 0)
+  handleScrollJump(getHomeContentScrollTop())
   void getSeriesOne()
 }
 
@@ -250,7 +274,15 @@ function onMouseEnter() {
   window.removeEventListener('click', closeDropdown)
 }
 
-defineExpose({ initData })
+defineExpose({ initData: refreshHandler })
+
+function getItemDisplayData(item: VideoElement) {
+  return item.displayData
+}
+
+function getItemKey(item: VideoElement) {
+  return item.aid
+}
 </script>
 
 <template>
@@ -258,7 +290,9 @@ defineExpose({ initData })
     <!-- 期号选择器 -->
     <div
       ref="containerRef"
-      pos="relative" mb-20px w-280px
+      pos="relative"
+      mb-20px
+      w-280px
       @mouseleave="onMouseLeave"
       @mouseenter="onMouseEnter"
     >
@@ -301,9 +335,14 @@ defineExpose({ initData })
               width: `${dropdownPosition.width}px`,
               backdropFilter: 'var(--bew-filter-glass-1)',
             }"
-            pos="absolute" bg="$bew-elevated" shadow="$bew-shadow-2"
-            mt-2 rounded="$bew-radius" z="10004"
-            max-h-400px of-hidden
+            pos="fixed"
+            bg="$bew-elevated"
+            shadow="$bew-shadow-2"
+            mt-2
+            rounded="$bew-radius"
+            z="10004"
+            max-h-400px
+            of-hidden
             @mouseenter="onMouseEnter"
             @mouseleave="onMouseLeave"
           >
@@ -313,12 +352,17 @@ defineExpose({ initData })
                 v-model="searchQuery"
                 type="text"
                 :placeholder="$t('home.search_issue')"
-                w-full px-3 py-2 rounded="$bew-radius"
-                bg="$bew-fill-2" border="1px solid transparent"
-                text="$bew-text-1" outline-none
+                w-full
+                px-3
+                py-2
+                rounded="$bew-radius"
+                bg="$bew-fill-2"
+                border="1px solid transparent"
+                text="$bew-text-1"
+                outline-none
                 transition="background-color duration-200, color duration-200, border-color duration-200, box-shadow duration-200"
                 focus:border="$bew-theme-color"
-              >
+              />
             </div>
 
             <!-- 列表 -->
@@ -337,10 +381,7 @@ defineExpose({ initData })
               >
                 {{ item.name || $t('home.weekly_issue', { number: item.number }) }}
               </div>
-              <div
-                v-if="filteredSeriesList.length === 0"
-                p="x-2 y-4" text="center $bew-text-3"
-              >
+              <div v-if="filteredSeriesList.length === 0" p="x-2 y-4" text="center $bew-text-3">
                 {{ $t('home.issue_not_found') }}
               </div>
             </div>
@@ -350,7 +391,9 @@ defineExpose({ initData })
         <!-- 遮罩 外部滚动时关闭下拉菜单 -->
         <div
           v-if="showDropdown"
-          pos="fixed top-0 left-0" w-full h-full
+          pos="fixed top-0 left-0"
+          w-full
+          h-full
           z="10003"
           @wheel="closeDropdown"
         />
@@ -364,10 +407,12 @@ defineExpose({ initData })
         :grid-layout="gridLayout"
         :loading="isLoading"
         :no-more-content="noMoreContent"
-        :transform-item="(item: VideoElement) => item.displayData"
-        :get-item-key="(item: VideoElement) => item.aid"
+        :request-failed="requestFailed"
+        :error-report-source="errorReportSource"
+        :transform-item="getItemDisplayData"
+        :get-item-key="getItemKey"
         show-preview
-        @refresh="initData"
+        @refresh="refreshHandler"
         @load-more="() => {}"
       />
     </div>
@@ -376,7 +421,7 @@ defineExpose({ initData })
 
 <style lang="scss" scoped>
 .series-item.active {
-  --uno: "bg-$bew-theme-color-auto text-$bew-text-auto font-600";
+  --uno: 'bg-$bew-theme-color-auto text-$bew-text-auto font-600';
 }
 
 // 下拉动画

@@ -4,15 +4,11 @@
     "src/contentScripts/index.ts",
     "src/inject/index.ts",
     "src/options/main.ts",
-    "src/popup/main.ts",
     "src/components/**",
     "scripts/*.ts",
     "*.config.*"
   ],
-  "ignoreDependencies": [
-    "@iconify/json",
-    "uno.css"
-  ],
+  "ignoreDependencies": ["@iconify/json", "uno.css"],
   "ignoreBinaries": ["gh", "xcrun"],
   "rules": {
     "types": "off",

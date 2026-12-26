@@ -4,20 +4,103 @@ import { useI18n } from 'vue-i18n'
 import Input from '~/components/Input.vue'
 import Select from '~/components/Select.vue'
 import { settings } from '~/logic'
-import type { AutoPlayMode, CollectedSeasonPlayAllMode, CustomPlayOrderContext, DefaultCustomPlayOrder } from '~/logic/storage'
+import type {
+  AutoPlayMode,
+  CollectedSeasonPlayAllMode,
+  CustomPlayOrderContext,
+  DefaultCustomPlayOrder,
+} from '~/logic/storage'
 
 import SettingsItem from '../../components/SettingsItem.vue'
 import SettingsItemGroup from '../../components/SettingsItemGroup.vue'
 import SettingsItemSubgroup from '../../components/SettingsItemSubgroup.vue'
+import SettingsSelectRow from '../../components/SettingsSelectRow.vue'
+import SettingsSwitch from '../../components/SettingsSwitch.vue'
 
 const { t } = useI18n()
 
-const nativeAutoPlayModes: { label: string, value: AutoPlayMode }[] = [
+type AutoPlaySettingsSection = 'playback-end' | 'random-play' | 'playlist-start'
+type AutoPlayContext = 'multipart' | 'collection' | 'watchLater' | 'playlist' | 'recommend'
+type AutoPlaySettingKey =
+  | 'autoPlayMultipart'
+  | 'autoPlayCollection'
+  | 'autoPlayWatchLater'
+  | 'autoPlayPlaylist'
+  | 'autoPlayRecommend'
+
+const props = withDefaults(
+  defineProps<{
+    sections?: readonly AutoPlaySettingsSection[]
+    /** 是否显示「播完自动移出稍后再看」；缺省 true（完整页）。 */
+    showWatchLaterRemove?: boolean
+    /** 是否显示「播完自动退出全屏」；缺省 true（完整页）。 */
+    showAutoExitFullscreen?: boolean
+    /** 按视频类型结束行为覆盖的场景列表；传空数组 [] 隐藏整个自定义播完开关与子组，缺省全部 5 项。 */
+    autoPlayContexts?: readonly AutoPlayContext[]
+    /** 自定义播放顺序覆盖的场景列表；传空数组 [] 隐藏覆盖开关与子组，缺省全部 4 项。 */
+    customPlayOrderContexts?: readonly CustomPlayOrderContext[]
+  }>(),
+  {
+    showWatchLaterRemove: true,
+    showAutoExitFullscreen: true,
+  },
+)
+
+function showSection(section: AutoPlaySettingsSection) {
+  return !props.sections || props.sections.includes(section)
+}
+
+const nativeAutoPlayModes: { label: string; value: AutoPlayMode }[] = [
   { label: 'auto_play_mode_auto_play', value: 'autoPlay' },
   { label: 'auto_play_mode_auto_play_with_recommend', value: 'autoPlayWithRecommend' },
   { label: 'auto_play_mode_pause_at_end', value: 'pauseAtEnd' },
   { label: 'auto_play_mode_loop', value: 'loop' },
 ]
+
+const nativeAutoPlayModeOptions = computed(() =>
+  nativeAutoPlayModes.map((mode) => ({
+    label: t(`settings.${mode.label}`),
+    value: mode.value,
+  })),
+)
+
+const allAutoPlayTypeItems: {
+  context: AutoPlayContext
+  setting: AutoPlaySettingKey
+  titleKey: string
+}[] = [
+  {
+    context: 'multipart',
+    setting: 'autoPlayMultipart',
+    titleKey: 'settings.auto_play_multipart',
+  },
+  {
+    context: 'collection',
+    setting: 'autoPlayCollection',
+    titleKey: 'settings.auto_play_collection',
+  },
+  {
+    context: 'watchLater',
+    setting: 'autoPlayWatchLater',
+    titleKey: 'settings.auto_play_watch_later',
+  },
+  {
+    context: 'playlist',
+    setting: 'autoPlayPlaylist',
+    titleKey: 'settings.auto_play_playlist',
+  },
+  {
+    context: 'recommend',
+    setting: 'autoPlayRecommend',
+    titleKey: 'settings.auto_play_recommend',
+  },
+]
+
+const visibleAutoPlayTypeItems = computed(() =>
+  props.autoPlayContexts
+    ? allAutoPlayTypeItems.filter((item) => props.autoPlayContexts!.includes(item.context))
+    : allAutoPlayTypeItems,
+)
 
 const defaultCustomPlayOrderOptions = computed(() => [
   {
@@ -42,12 +125,19 @@ const customPlayOrderOverrideOptions = computed(() => [
   ...defaultCustomPlayOrderOptions.value,
 ])
 
-const customPlayOrderContextOptions = computed<{ label: string, value: CustomPlayOrderContext }[]>(() => [
-  { label: t('settings.auto_play_multipart'), value: 'multipart' },
-  { label: t('settings.auto_play_collection'), value: 'collection' },
-  { label: t('settings.auto_play_watch_later'), value: 'watchLater' },
-  { label: t('settings.auto_play_playlist'), value: 'playlist' },
-])
+const customPlayOrderContextOptions = computed<{ label: string; value: CustomPlayOrderContext }[]>(
+  () => {
+    const allOptions: { label: string; value: CustomPlayOrderContext }[] = [
+      { label: t('settings.auto_play_multipart'), value: 'multipart' },
+      { label: t('settings.auto_play_collection'), value: 'collection' },
+      { label: t('settings.auto_play_watch_later'), value: 'watchLater' },
+      { label: t('settings.auto_play_playlist'), value: 'playlist' },
+    ]
+    return props.customPlayOrderContexts
+      ? allOptions.filter((option) => props.customPlayOrderContexts!.includes(option.value))
+      : allOptions
+  },
+)
 
 const collectedSeasonPlayAllModeOptions = computed(() => [
   {
@@ -81,93 +171,53 @@ const randomPlayActivationModeOptions = computed(() => {
 
 <template>
   <div>
-    <SettingsItemGroup :title="$t('settings.group_playback_end_behavior')">
-      <SettingsItem
+    <SettingsItemGroup
+      v-if="showSection('playback-end')"
+      :title="$t('settings.group_playback_end_behavior')"
+    >
+      <SettingsSwitch
+        v-if="props.showWatchLaterRemove"
         :title="t('settings.auto_remove_watch_later_on_end')"
         :desc="t('settings.auto_remove_watch_later_on_end_desc')"
-        right-width="auto"
-      >
-        <Radio v-model="settings.autoRemoveWatchLaterOnEnd" />
-      </SettingsItem>
+        v-model="settings.autoRemoveWatchLaterOnEnd"
+      />
 
-      <SettingsItem
-        :title="t('settings.use_bilibili_default_auto_play')"
-        :desc="t('settings.use_bilibili_default_auto_play_desc')"
-        right-width="auto"
-      >
-        <Radio v-model="settings.useBilibiliDefaultAutoPlay" />
-      </SettingsItem>
+      <SettingsSwitch
+        v-if="props.showAutoExitFullscreen"
+        :title="t('settings.auto_exit_fullscreen_on_end')"
+        :desc="t('settings.auto_exit_fullscreen_on_end_desc')"
+        v-model="settings.autoExitFullscreenOnEnd"
+      />
 
-      <SettingsItemSubgroup
-        v-if="!settings.useBilibiliDefaultAutoPlay"
-        :title="t('settings.group_video_type_end_behavior')"
-        :desc="t('settings.group_custom_auto_play_behavior_desc')"
-      >
-        <SettingsItem
-          :title="t('settings.auto_play_multipart')"
-          right-width="auto"
+      <template v-if="visibleAutoPlayTypeItems.length">
+        <SettingsSwitch
+          :title="t('settings.use_bilibili_default_auto_play')"
+          :desc="t('settings.use_bilibili_default_auto_play_desc')"
+          v-model="settings.useBilibiliDefaultAutoPlay"
+        />
+
+        <SettingsItemSubgroup
+          v-if="!settings.useBilibiliDefaultAutoPlay"
+          :title="t('settings.group_video_type_end_behavior')"
+          :desc="t('settings.group_custom_auto_play_behavior_desc')"
         >
-          <Select
-            v-model="settings.autoPlayMultipart"
-            :options="nativeAutoPlayModes.map(m => ({ label: $t(`settings.${m.label}`), value: m.value }))"
-            w="176px"
+          <SettingsSelectRow
+            v-for="item in visibleAutoPlayTypeItems"
+            :key="item.context"
+            :title="t(item.titleKey)"
+            v-model="settings[item.setting]"
+            :options="nativeAutoPlayModeOptions"
           />
-        </SettingsItem>
-
-        <SettingsItem
-          :title="t('settings.auto_play_collection')"
-          right-width="auto"
-        >
-          <Select
-            v-model="settings.autoPlayCollection"
-            :options="nativeAutoPlayModes.map(m => ({ label: $t(`settings.${m.label}`), value: m.value }))"
-            w="176px"
-          />
-        </SettingsItem>
-
-        <SettingsItem
-          :title="t('settings.auto_play_watch_later')"
-          right-width="auto"
-        >
-          <Select
-            v-model="settings.autoPlayWatchLater"
-            :options="nativeAutoPlayModes.map(m => ({ label: $t(`settings.${m.label}`), value: m.value }))"
-            w="176px"
-          />
-        </SettingsItem>
-
-        <SettingsItem
-          :title="t('settings.auto_play_playlist')"
-          right-width="auto"
-        >
-          <Select
-            v-model="settings.autoPlayPlaylist"
-            :options="nativeAutoPlayModes.map(m => ({ label: $t(`settings.${m.label}`), value: m.value }))"
-            w="176px"
-          />
-        </SettingsItem>
-
-        <SettingsItem
-          :title="t('settings.auto_play_recommend')"
-          right-width="auto"
-        >
-          <Select
-            v-model="settings.autoPlayRecommend"
-            :options="nativeAutoPlayModes.map(m => ({ label: $t(`settings.${m.label}`), value: m.value }))"
-            w="176px"
-          />
-        </SettingsItem>
-      </SettingsItemSubgroup>
+        </SettingsItemSubgroup>
+      </template>
     </SettingsItemGroup>
 
-    <SettingsItemGroup :title="t('settings.group_random_play')">
-      <SettingsItem
+    <SettingsItemGroup v-if="showSection('random-play')" :title="t('settings.group_random_play')">
+      <SettingsSwitch
         :title="t('settings.enable_random_play')"
         :desc="t('settings.enable_random_play_desc')"
-        right-width="auto"
-      >
-        <Radio v-model="settings.enableRandomPlay" />
-      </SettingsItem>
+        v-model="settings.enableRandomPlay"
+      />
 
       <SettingsItem
         v-if="settings.enableRandomPlay"
@@ -175,40 +225,38 @@ const randomPlayActivationModeOptions = computed(() => {
         :desc="t('settings.default_custom_play_order_desc')"
         right-width="auto"
       >
-        <Select v-model="settings.defaultCustomPlayOrder" :options="defaultCustomPlayOrderOptions" w="160px" />
+        <Select
+          v-model="settings.defaultCustomPlayOrder"
+          :options="defaultCustomPlayOrderOptions"
+          w="160px"
+        />
       </SettingsItem>
 
-      <SettingsItem
-        v-if="settings.enableRandomPlay"
-        :title="t('settings.enable_custom_play_order_overrides')"
-        :desc="t('settings.enable_custom_play_order_overrides_desc')"
-        right-width="auto"
-      >
-        <Radio v-model="settings.enableCustomPlayOrderOverrides" />
-      </SettingsItem>
+      <template v-if="settings.enableRandomPlay && customPlayOrderContextOptions.length">
+        <SettingsSwitch
+          :title="t('settings.enable_custom_play_order_overrides')"
+          :desc="t('settings.enable_custom_play_order_overrides_desc')"
+          v-model="settings.enableCustomPlayOrderOverrides"
+        />
 
-      <SettingsItemSubgroup
-        v-if="settings.enableRandomPlay && settings.enableCustomPlayOrderOverrides"
-        :title="t('settings.custom_play_order_overrides')"
-        :desc="t('settings.custom_play_order_overrides_desc')"
-      >
-        <SettingsItem
-          v-for="context in customPlayOrderContextOptions"
-          :key="context.value"
-          :title="context.label"
-          right-width="auto"
+        <SettingsItemSubgroup
+          v-if="settings.enableCustomPlayOrderOverrides"
+          :title="t('settings.custom_play_order_overrides')"
+          :desc="t('settings.custom_play_order_overrides_desc')"
         >
-          <Select
+          <SettingsSelectRow
+            v-for="context in customPlayOrderContextOptions"
+            :key="context.value"
+            :title="context.label"
             v-model="settings.customPlayOrderOverrides[context.value]"
             :options="customPlayOrderOverrideOptions"
-            w="160px"
           />
-        </SettingsItem>
-      </SettingsItemSubgroup>
+        </SettingsItemSubgroup>
+      </template>
     </SettingsItemGroup>
 
     <SettingsItemGroup
-      v-if="settings.enableRandomPlay"
+      v-if="showSection('random-play') && settings.enableRandomPlay"
       :title="t('settings.group_random_play_settings')"
       :desc="t('settings.group_random_play_settings_desc')"
     >
@@ -217,24 +265,26 @@ const randomPlayActivationModeOptions = computed(() => {
         :desc="t('settings.random_play_mode_desc')"
         right-width="auto"
       >
-        <Select v-model="settings.randomPlayMode" :options="randomPlayActivationModeOptions" w="160px" />
+        <Select
+          v-model="settings.randomPlayMode"
+          :options="randomPlayActivationModeOptions"
+          w="160px"
+        />
       </SettingsItem>
 
       <SettingsItem
         v-if="settings.randomPlayMode === 'auto'"
         :title="t('settings.min_videos_for_random')"
-        :desc="t('settings.min_videos_for_random_desc')"
         right-width="auto"
       >
-        <Input
-          v-model="settings.minVideosForRandom"
-          type="number"
-          w="120px"
-        />
+        <Input v-model="settings.minVideosForRandom" type="number" w="120px" />
       </SettingsItem>
     </SettingsItemGroup>
 
-    <SettingsItemGroup :title="t('settings.group_playlist_start_behavior')">
+    <SettingsItemGroup
+      v-if="showSection('playlist-start')"
+      :title="t('settings.group_playlist_start_behavior')"
+    >
       <SettingsItem
         :title="t('settings.collected_season_play_all_mode')"
         :desc="t('settings.collected_season_play_all_mode_desc')"
@@ -250,5 +300,4 @@ const randomPlayActivationModeOptions = computed(() => {
   </div>
 </template>
 
-<style lang="scss" scoped>
-</style>
+<style lang="scss" scoped></style>

@@ -2,6 +2,7 @@ import { defineStore } from 'pinia'
 
 import { HomeSubPage } from '~/contentScripts/views/Home/types'
 import { AppPage } from '~/enums/appEnums'
+import { buildNativeFavlistUrl } from '~/utils/favoriteFolderUrl'
 import { getUserID } from '~/utils/main'
 
 export interface DockItem {
@@ -45,8 +46,8 @@ export const useMainStore = defineStore('main', () => {
       },
       {
         i18nKey: 'dock.anime',
-        icon: 'i-mingcute:tv-2-line',
-        iconActivated: 'i-mingcute:tv-2-fill',
+        icon: 'i-mingcute:bilibili-line',
+        iconActivated: 'i-mingcute:bilibili-fill',
         page: AppPage.Anime,
         openInNewTab: false,
         useOriginalBiliPage: false,
@@ -60,7 +61,7 @@ export const useMainStore = defineStore('main', () => {
         page: AppPage.Favorites,
         openInNewTab: false,
         useOriginalBiliPage: false,
-        url: `https://space.bilibili.com/${getUserID()}/favlist`,
+        url: buildNativeFavlistUrl(getUserID()),
         hasBewlyPage: true,
       },
       {
@@ -96,50 +97,48 @@ export const useMainStore = defineStore('main', () => {
     ]
   })
 
-  const homeTabs = shallowReadonly<HomeTab[]>(
-    [
-      {
-        i18nKey: 'home.for_you',
-        page: HomeSubPage.ForYou,
-      },
-      {
-        i18nKey: 'home.following',
-        page: HomeSubPage.Following,
-      },
-      {
-        i18nKey: 'home.subscribed_series',
-        page: HomeSubPage.SubscribedSeries,
-      },
-      {
-        i18nKey: 'home.trending',
-        page: HomeSubPage.Trending,
-      },
-      {
-        i18nKey: 'home.weekly',
-        page: HomeSubPage.Weekly,
-      },
-      {
-        i18nKey: 'home.precious',
-        page: HomeSubPage.Precious,
-      },
-      {
-        i18nKey: 'home.ranking',
-        page: HomeSubPage.Ranking,
-      },
-      {
-        i18nKey: 'home.live',
-        page: HomeSubPage.Live,
-      },
-    ],
-  )
+  const homeTabs = shallowReadonly<HomeTab[]>([
+    {
+      i18nKey: 'home.for_you',
+      page: HomeSubPage.ForYou,
+    },
+    {
+      i18nKey: 'home.following',
+      page: HomeSubPage.Following,
+    },
+    {
+      i18nKey: 'home.subscribed_series',
+      page: HomeSubPage.SubscribedSeries,
+    },
+    {
+      i18nKey: 'home.trending',
+      page: HomeSubPage.Trending,
+    },
+    {
+      i18nKey: 'home.weekly',
+      page: HomeSubPage.Weekly,
+    },
+    {
+      i18nKey: 'home.precious',
+      page: HomeSubPage.Precious,
+    },
+    {
+      i18nKey: 'home.ranking',
+      page: HomeSubPage.Ranking,
+    },
+    {
+      i18nKey: 'home.live',
+      page: HomeSubPage.Live,
+    },
+  ])
 
   function getBiliWebPageURLByPage(page: AppPage): string {
-    const dockItem = dockItems.value.find(e => e.page === page)
+    const dockItem = dockItems.value.find((e) => e.page === page)
     return dockItem?.url || ''
   }
 
   function getDockItemByPage(page: AppPage): DockItem | undefined {
-    return dockItems.value.find(e => e.page === page)
+    return dockItems.value.find((e) => e.page === page)
   }
 
   return { dockItems, homeTabs, getBiliWebPageURLByPage, getDockItemByPage }

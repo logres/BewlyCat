@@ -2,18 +2,29 @@
 import { useI18n } from 'vue-i18n'
 
 import Empty from '~/components/Empty.vue'
-import Icon from '~/components/Icon.vue'
 import Loading from '~/components/Loading.vue'
-import Tooltip from '~/components/Tooltip.vue'
+import SegmentIndicator from '~/components/SegmentIndicator.vue'
+import {
+  getTopBarPopViewAllHref,
+  shouldInterceptTopBarPopViewAllClick,
+} from '~/components/TopBar/composables/useTopBarInteraction'
+import WatchLaterCoverButton from '~/components/WatchLaterCoverButton.vue'
 import { useOptimizedScroll } from '~/composables/useOptimizedScroll'
 import { settings } from '~/logic'
-import { ensureWatchLaterState, isInWatchLater, markWatchLater } from '~/logic/watchLaterState'
+import { ensureWatchLaterState } from '~/logic/watchLaterState'
 import { useTopBarStore } from '~/stores/topBarStore'
-import api from '~/utils/api'
-import { getCSRF, scrollToTop } from '~/utils/main'
+import { scrollToTop } from '~/utils/main'
+import { createMomentsScrollIntent } from '~/utils/momentsScroll'
+
+import PopMediaCard from './PopMediaCard.vue'
+
+const emit = defineEmits<{ viewAllClick: [event: MouseEvent] }>()
 
 type MomentType = 'video' | 'live' | 'article'
-interface MomentTab { type: MomentType, name: any }
+interface MomentTab {
+  type: MomentType
+  name: any
+}
 
 const topBarStore = useTopBarStore()
 
@@ -33,52 +44,167 @@ const momentTabs = computed((): MomentTab[] => {
       name: t('topbar.moments_dropdown.tabs.live'),
     },
   ]
-},
-)
+})
 const selectedMomentTab = ref<MomentTab>(momentTabs.value[0])
 
 const momentsWrap = ref<HTMLElement>()
+let listGeneration = 0
+let visibleProgressTimer: ReturnType<typeof setTimeout> | null = null
+const scrollIntent = createMomentsScrollIntent(
+  () => momentsWrap.value?.scrollTop ?? 0,
+  handleReachTop,
+)
 
-watch(() => selectedMomentTab.value.type, (newVal, oldVal) => {
-  if (newVal === oldVal)
+function clearVisibleProgressTimer() {
+  if (visibleProgressTimer) {
+    clearTimeout(visibleProgressTimer)
+    visibleProgressTimer = null
+  }
+}
+
+/** 根据当前视口最上方可见卡片推进本地已看进度，实时扣减未读角标（#1561）。 */
+function syncVisibleProgress() {
+  const wrap = momentsWrap.value
+  if (!wrap || selectedMomentTab.value.type !== 'video' || !topBarStore.hasNewerMoments) return
+
+  const wrapRect = wrap.getBoundingClientRect()
+  if (wrapRect.height <= 0) return
+
+  const cards = wrap.querySelectorAll<HTMLElement>('[data-dyn-id]')
+  for (let i = 0; i < cards.length; i++) {
+    const card = cards[i]
+    const dynId = card.dataset.dynId
+    if (!dynId) continue
+    const cardRect = card.getBoundingClientRect()
+    if (cardRect.bottom > wrapRect.top + 8) {
+      topBarStore.advanceMomentsSeenProgress(dynId)
+      return
+    }
+  }
+}
+
+function scheduleVisibleProgressSync() {
+  if (
+    visibleProgressTimer ||
+    selectedMomentTab.value.type !== 'video' ||
+    !topBarStore.hasNewerMoments
+  )
     return
 
-  if (momentsWrap.value)
-    scrollToTop(momentsWrap.value)
+  visibleProgressTimer = setTimeout(() => {
+    visibleProgressTimer = null
+    syncVisibleProgress()
+  }, 150)
+}
 
-  initData()
-})
+onUnmounted(clearVisibleProgressTimer)
+
+watch(
+  () => selectedMomentTab.value.type,
+  (newVal, oldVal) => {
+    if (newVal === oldVal) return
+
+    if (momentsWrap.value) scrollToTop(momentsWrap.value)
+
+    initData()
+  },
+)
 
 // 使用 useOptimizedScroll 处理滚动加载
 function handleReachBottom() {
-  if (topBarStore.isLoadingMoments || topBarStore.moments.length === 0)
-    return
+  if (topBarStore.isLoadingMoments || topBarStore.moments.length === 0) return
 
   getData()
 }
 
+function handleReachTop() {
+  if (
+    !momentsWrap.value ||
+    !topBarStore.hasNewerMoments ||
+    topBarStore.isLoadingNewerMoments ||
+    topBarStore.isLoadingMoments ||
+    topBarStore.moments.length === 0
+  )
+    return
+
+  const options = scrollIntent.nearTop(momentsWrap.value.scrollTop)
+  if (options) void getNewerData(options)
+}
+
 useOptimizedScroll(
   momentsWrap,
-  { onReachBottom: handleReachBottom },
-  { bottomThreshold: 400, throttleDelay: 100 },
+  { onReachBottom: handleReachBottom, onReachTop: handleReachTop },
+  { bottomThreshold: 400, topThreshold: 200, throttleDelay: 100 },
 )
 
 function onClickTab(tab: MomentTab) {
   // Prevent changing tab when loading, cuz it will cause a bug
-  if (topBarStore.isLoadingMoments || tab.type === selectedMomentTab.value.type)
-    return
+  if (topBarStore.isLoadingMoments || tab.type === selectedMomentTab.value.type) return
 
   selectedMomentTab.value = tab
   // 移除这里的 initData() 调用，因为 watch 已经会处理
 }
 
-function initData() {
-  topBarStore.initMomentsData(selectedMomentTab.value.type)
+async function initData() {
   void ensureWatchLaterState()
+  await loadFromStart(async (type) => {
+    await topBarStore.initMomentsData(type)
+  })
+}
+
+async function jumpToLastSeen() {
+  if (topBarStore.isLoadingMoments) return
+  await loadFromStart(async (type) => {
+    await topBarStore.jumpToLastSeenMoment(type)
+  })
+}
+
+async function jumpToLatest() {
+  if (topBarStore.isLoadingMoments) return
+  const generation = ++listGeneration
+  clearVisibleProgressTimer()
+  scrollIntent.reset()
+  const type = selectedMomentTab.value.type
+  if (await topBarStore.jumpToLatestMoments(type)) {
+    await nextTick()
+    if (generation === listGeneration && momentsWrap.value) momentsWrap.value.scrollTop = 0
+  }
+}
+
+async function loadFromStart(load: (type: MomentType) => Promise<void>) {
+  const generation = ++listGeneration
+  clearVisibleProgressTimer()
+  scrollIntent.reset()
+  if (momentsWrap.value) momentsWrap.value.scrollTop = 0
+  const type = selectedMomentTab.value.type
+  await load(type)
+  // 从上次看到的位置开始时先向上预取一批（保留 offset，不提前请求首页推进服务端已读位）
+  if (generation === listGeneration && topBarStore.hasNewerMoments)
+    await getNewerData({ allowReachTop: false })
+  await nextTick()
+  if (generation === listGeneration) syncVisibleProgress()
 }
 
 function getData() {
   topBarStore.getMomentsData(selectedMomentTab.value.type)
+}
+
+/** 向上插入更新的动态，并按新增高度下移滚动位置，保持当前阅读位置不动 */
+async function getNewerData(options?: { allowReachTop?: boolean }) {
+  const wrap = momentsWrap.value
+  if (!wrap || !topBarStore.hasNewerMoments || topBarStore.isLoadingNewerMoments) return
+
+  const type = selectedMomentTab.value.type
+  const generation = listGeneration
+  const previousHeight = wrap.scrollHeight
+  await topBarStore.getNewerTopBarMoments(type, options)
+  await nextTick()
+  if (generation !== listGeneration || wrap !== momentsWrap.value) return
+  const delta = wrap.scrollHeight - previousHeight
+  if (delta > 0) {
+    scrollIntent.reset()
+    wrap.scrollTop += delta
+  }
 }
 
 // 顶栏动态 API：8 为视频，64 为专栏
@@ -88,82 +214,93 @@ function isVideoMoment(moment: { itemType?: number }) {
   return moment.itemType === VIDEO_MOMENT_TYPE
 }
 
-function toggleWatchLater(rid: number | string | undefined) {
-  const aid = Number(rid || 0)
-  const accountId = topBarStore.userInfo.mid
-  if (!aid || !topBarStore.isLogin || !accountId)
-    return
-
-  const added = isInWatchLater({ aid })
-  const request = added
-    ? api.watchlater.removeFromWatchLater({ aid, csrf: getCSRF() })
-    : api.watchlater.saveToWatchLater({ aid, csrf: getCSRF() })
-  request.then((res) => {
-    if (res.code === 0 && topBarStore.isLogin && topBarStore.userInfo.mid === accountId) {
-      markWatchLater({ aid }, !added)
-      void topBarStore.syncWatchLaterState()
-    }
-  })
-}
-
 defineExpose({
   initData,
+  syncVisibleProgress,
 })
 </script>
 
 <template>
   <div
-    h="[calc(100vh-100px)]" max-h-500px
+    h="[calc(100vh-100px)]"
+    max-h-500px
     important-overflow-y-overlay
     bg="$bew-elevated"
     w="380px"
     pos="relative"
-    shadow="$bew-shadow-3"
-    border="1 $bew-popover-border-color"
+    shadow="[var(--bew-shadow-edge-glow-1),var(--bew-shadow-3)]"
+    border="1 $bew-border-color"
     class="moments-pop bew-popover"
     data-key="moments"
     flex="~ col"
   >
     <!-- top bar -->
     <header
-      flex="~ items-center justify-between"
+      flex="~ wrap items-center justify-between gap-2"
       p="x-6 y-5"
       pos="sticky top-0 left-0"
       w="full"
       z="2"
     >
-      <div flex="~">
-        <div
+      <div class="bew-segment-control" flex-shrink-0>
+        <SegmentIndicator :active-key="selectedMomentTab.type" />
+        <button
           v-for="tab in momentTabs"
           :key="tab.type"
-          m="r-4"
-          transition="background-color duration-200, color duration-200, opacity duration-200"
-          class="tab"
-          :class="tab.type === selectedMomentTab.type ? 'tab-selected' : ''"
-          cursor="pointer"
+          type="button"
+          class="bew-segment-control__item"
+          data-segment-item
+          :data-active="tab.type === selectedMomentTab.type"
+          :aria-pressed="tab.type === selectedMomentTab.type"
           @click="onClickTab(tab)"
         >
           {{ tab.name }}
-        </div>
+        </button>
       </div>
-      <ALink
-        href="https://t.bilibili.com/"
-        type="topBar"
-        flex="~ items-center"
-      >
-        <span text="sm">{{ $t('common.view_all') }}</span>
-      </ALink>
+      <div flex="~ items-center gap-3">
+        <button
+          v-if="selectedMomentTab.type === 'video' && topBarStore.canJumpToLastSeenMoment"
+          type="button"
+          class="bew-top-bar-pop-action"
+          flex="~ items-center gap-1"
+          @click="jumpToLastSeen"
+        >
+          <span i-tabler-arrow-down />
+          <span text="sm">{{ $t('topbar.moments_dropdown.jump_to_last_seen') }}</span>
+        </button>
+        <ALink
+          :href="getTopBarPopViewAllHref('moments', 'https://t.bilibili.com/')"
+          type="topBar"
+          :custom-click-event="shouldInterceptTopBarPopViewAllClick('moments')"
+          class="bew-top-bar-pop-action"
+          flex="~ items-center"
+          @click="(event: MouseEvent) => emit('viewAllClick', event)"
+        >
+          <span text="sm">{{ $t('common.view_all') }}</span>
+        </ALink>
+      </div>
     </header>
 
     <!-- moments wrapper -->
     <main
       ref="momentsWrap"
+      class="moments-pop__list"
+      :class="{
+        'moments-pop__list--has-floating-action':
+          selectedMomentTab.type === 'video' && topBarStore.hasNewerMoments,
+      }"
       overflow-x-hidden
       overflow-y-auto
       p="x-3"
       flex="~ col gap-2"
       flex-1
       min-h-0
+      @scroll.passive="scheduleVisibleProgressSync"
+      @wheel.passive="scrollIntent.wheel"
+      @touchstart.passive="scrollIntent.touchstart"
+      @touchmove.passive="scrollIntent.touchmove"
+      @pointerdown.passive="scrollIntent.pointerdown($event, momentsWrap)"
+      @keydown="scrollIntent.keydown"
     >
       <!-- loading -->
       <Loading
@@ -177,165 +314,124 @@ defineExpose({
       <Empty
         v-else-if="!topBarStore.isLoadingMoments && topBarStore.moments.length === 0"
         pos="absolute top-0 left-0"
-        z="0" w="full" h="full"
+        z="0"
+        w="full"
+        h="full"
         flex="~ items-center"
       />
 
       <!-- moments -->
-      <TransitionGroup name="list">
-        <ALink
-          v-for="(moment, index) in topBarStore.moments"
-          :key="moment.id_str"
-          :href="moment.link"
-          type="topBar"
-          class="group bew-content-card"
-          m="last:b-4" p="2"
-          hover:bg="$bew-fill-2"
-          duration-300
-          pos="relative"
-        >
-          <!-- new moment dot -->
+      <TransitionGroup name="list" move-class="moments-pop__item-no-move">
+        <!-- TransitionGroup 会以 template 的 key 加子节点序号作为子节点 key；v-if 为假时保留注释占位，序号不变 -->
+        <template v-for="(moment, index) in topBarStore.moments" :key="moment.id_str">
           <div
-            v-if="topBarStore.isNewMoment(index) && selectedMomentTab.type === 'video'"
-            rounded="full"
-            w="8px"
-            h="8px"
-            m="-2"
-            bg="$bew-theme-color"
-            pos="absolute -top-12px -left-12px"
-            style="box-shadow: 0 0 4px var(--bew-theme-color)"
-          />
-          <section flex="~ row-reverse gap-4 items-stretch">
-            <div class="bew-top-bar-media-copy moments-pop__copy">
-              <h3
-                :title="moment.title"
-                class="bew-top-bar-media-title moments-pop__title"
-              >
-                {{ moment.title }}
-              </h3>
-
-              <div class="moments-pop__byline" flex="~ items-center gap-1" min-w-0>
-                <ALink
-                  :href="moment.authorJumpUrl"
-                  type="topBar"
-                  :stop-propagation="true"
-                  rounded="1/2"
-                  w="24px" h="24px"
-                  bg="$bew-skeleton"
-                  flex="~ items-center justify-center"
-                  shrink-0
-                >
-                  <img
-                    :src="`${moment.authorFace}@48w_48h_1c`"
-                    rounded="1/2"
-                    w="20px" h="20px"
-                  >
-                </ALink>
-
-                <div
-                  class="bew-top-bar-media-author--compact moments-pop__author"
-                  min-w-0
-                  flex-1
-                >
-                  <!-- 联合投稿显示多个作者 -->
-                  <template v-if="moment.isCollaborative && moment.authors">
-                    <template v-for="(author, idx) in moment.authors" :key="author.jump_url">
-                      <ALink
-                        :href="author.jump_url"
-                        type="topBar"
-                        :stop-propagation="true"
-                        class="bew-top-bar-media-author"
-                      >
-                        {{ author.name }}
-                      </ALink>
-                      <span v-if="Number(idx) < moment.authors.length - 1" text="$bew-text-2">/</span>
-                    </template>
-                  </template>
-                  <!-- 单个作者 -->
+            v-if="selectedMomentTab.type === 'video' && topBarStore.isLastSeenMoment(index)"
+            class="moments-pop__last-seen"
+          >
+            {{ $t('topbar.moments_dropdown.last_seen') }}
+          </div>
+          <ALink
+            :href="moment.link"
+            :data-dyn-id="selectedMomentTab.type === 'video' ? moment.dynId : undefined"
+            type="topBar"
+            block
+            class="group bew-content-card bew-cover-action-focus-host"
+            m="last:b-4"
+            p="2"
+            hover:bg="$bew-fill-2"
+            duration-300
+            pos="relative"
+          >
+            <!-- new moment dot -->
+            <div
+              v-if="topBarStore.isNewMoment(index) && selectedMomentTab.type === 'video'"
+              rounded="full"
+              w="8px"
+              h="8px"
+              m="-2"
+              bg="$bew-theme-color"
+              pos="absolute -top-12px -left-12px"
+              style="box-shadow: 0 0 4px var(--bew-theme-color)"
+            />
+            <PopMediaCard
+              :title="moment.title"
+              :cover="`${moment.cover}@240w_135h_1c`"
+              stretch
+              narrow
+              cover-class="bew-cover-action-host"
+              copy-class="moments-pop__copy"
+              title-class="moments-pop__title"
+            >
+              <template #byline>
+                <div class="moments-pop__byline" flex="~ items-center gap-1" min-w-0>
                   <ALink
-                    v-else
                     :href="moment.authorJumpUrl"
                     type="topBar"
                     :stop-propagation="true"
-                    class="bew-top-bar-media-author"
+                    rounded="1/2"
+                    w="24px"
+                    h="24px"
+                    bg="$bew-skeleton"
+                    flex="~ items-center justify-center"
+                    shrink-0
                   >
-                    {{ moment.author }}
+                    <img :src="`${moment.authorFace}@48w_48h_1c`" rounded="1/2" w="20px" h="20px" />
                   </ALink>
-                </div>
 
-                <div
-                  class="bew-top-bar-media-meta"
-                  shrink-0
-                  whitespace-nowrap
-                >
-                  <!-- publish time -->
-                  <span v-if="selectedMomentTab.type !== 'live'" text="$bew-text-2">
-                    {{ moment.pubTime }}
-                  </span>
-
-                  <!-- Live -->
-                  <span
-                    v-else
-                    text="$bew-theme-color"
-                    font="semibold"
-                    flex="~ items-center"
-                  >
-                    <span i-fluent:live-24-filled m="r-1" />
-                    {{ $t('topbar.moments_dropdown.live_status') }}
-                  </span>
-                </div>
-              </div>
-            </div>
-
-            <div
-              class="bew-top-bar-media-column bew-top-bar-media-column--narrow moments-pop__cover"
-              bg="$bew-skeleton"
-              pos="relative"
-            >
-              <div
-                class="bew-top-bar-media-frame"
-                flex="~ items-center justify-center"
-              >
-                <img
-                  :src="`${moment.cover}@240w_135h_1c`"
-                  :alt="moment.title"
-                >
-              </div>
-              <div
-                v-if="isVideoMoment(moment)"
-                class="moments-pop__watch-later"
-                opacity-0 group-hover:opacity-100
-                pos="absolute top-0 right-0"
-                m="1"
-                z-2
-                duration-300
-              >
-                <Tooltip
-                  :content="isInWatchLater({ aid: moment.rid })
-                    ? $t('common.added')
-                    : $t('common.save_to_watch_later')"
-                  placement="left"
-                  type="dark"
-                >
-                  <div
-                    w="24px" h="24px"
-                    grid="~ place-items-center"
-                    bg="black opacity-60"
-                    rounded="$bew-radius-half"
-                    color-white
-                    @click.stop.prevent="toggleWatchLater(moment.rid)"
-                  >
-                    <Icon
-                      v-if="isInWatchLater({ aid: moment.rid })"
-                      icon="line-md:confirm"
-                    />
-                    <div v-else i-mingcute:carplay-line />
+                  <div class="bew-top-bar-media-author--compact moments-pop__author" min-w-0 flex-1>
+                    <!-- 联合投稿显示多个作者 -->
+                    <template v-if="moment.isCollaborative && moment.authors">
+                      <template v-for="(author, idx) in moment.authors" :key="author.jump_url">
+                        <ALink
+                          :href="author.jump_url"
+                          type="topBar"
+                          :stop-propagation="true"
+                          class="bew-top-bar-media-author"
+                        >
+                          {{ author.name }}
+                        </ALink>
+                        <span v-if="Number(idx) < moment.authors.length - 1" text="$bew-text-2"
+                          >/</span
+                        >
+                      </template>
+                    </template>
+                    <!-- 单个作者 -->
+                    <ALink
+                      v-else
+                      :href="moment.authorJumpUrl"
+                      type="topBar"
+                      :stop-propagation="true"
+                      class="bew-top-bar-media-author"
+                    >
+                      {{ moment.author }}
+                    </ALink>
                   </div>
-                </Tooltip>
-              </div>
-            </div>
-          </section>
-        </ALink>
+
+                  <div class="bew-top-bar-media-meta" shrink-0 whitespace-nowrap>
+                    <!-- publish time -->
+                    <span v-if="selectedMomentTab.type !== 'live'" text="$bew-text-2">
+                      {{ moment.pubTime }}
+                    </span>
+
+                    <!-- Live -->
+                    <span v-else text="$bew-theme-color" font="semibold" flex="~ items-center">
+                      <span i-fluent:live-24-filled m="r-1" />
+                      {{ $t('topbar.moments_dropdown.live_status') }}
+                    </span>
+                  </div>
+                </div>
+              </template>
+
+              <template #coverTopRight>
+                <WatchLaterCoverButton
+                  :target="isVideoMoment(moment) ? { aid: moment.rid } : undefined"
+                  size="sm"
+                  tooltip-placement="left"
+                />
+              </template>
+            </PopMediaCard>
+          </ALink>
+        </template>
       </TransitionGroup>
 
       <!-- loading -->
@@ -343,51 +439,176 @@ defineExpose({
         <Loading v-if="topBarStore.isLoadingMoments && topBarStore.moments.length !== 0" m="b-4" />
       </Transition>
     </main>
+
+    <!-- 处于「上次看到的位置」模式时，在底部提供一键直达最新动态的悬浮入口（#1561） -->
+    <Transition name="fade">
+      <div
+        v-if="selectedMomentTab.type === 'video' && topBarStore.hasNewerMoments"
+        class="moments-pop__jump-latest-bar"
+      >
+        <button
+          type="button"
+          class="moments-pop__jump-latest-btn"
+          :disabled="topBarStore.isLoadingMoments"
+          @click="jumpToLatest"
+        >
+          <span
+            class="moments-pop__jump-latest-icon"
+            :class="
+              topBarStore.isLoadingNewerMoments ? 'i-svg-spinners:ring-resize' : 'i-tabler-arrow-up'
+            "
+            aria-hidden="true"
+          />
+          <span>{{ $t('moments.jump_to_latest') }}</span>
+          <span
+            v-if="topBarStore.remainingNewerMomentsCount > 0"
+            class="moments-pop__jump-latest-badge"
+          >
+            {{
+              topBarStore.remainingNewerMomentsCount > 99
+                ? '99+'
+                : topBarStore.remainingNewerMomentsCount
+            }}
+          </span>
+        </button>
+      </div>
+    </Transition>
   </div>
 </template>
 
 <style lang="scss" scoped>
-.tab {
-  --uno: "relative text-$bew-text-2";
-  font-weight: var(--bew-font-weight-semibold);
+// copy / title 渲染在 PopMediaCard 内部，需 :deep 穿透作用域
+.moments-pop {
+  :deep(.moments-pop__copy) {
+    display: flex;
+    flex-direction: column;
+  }
 
-  &::after {
-    --uno: "absolute bottom-0 left-0 w-full h-12px bg-$bew-theme-color opacity-0 transform scale-x-0 -z-1";
-    --uno: "transition-colors duration-200";
-    content: "";
+  // 标题字号/行高沿用全局 --bew-top-bar-media-title-*（14/20，与收藏、历史、
+  // 稍后再看 Pop 共用），此处仅解除两行截断以完整展示。
+  :deep(.moments-pop__title) {
+    display: block;
+    overflow: visible;
+    text-overflow: unset;
+    -webkit-line-clamp: unset;
+    line-clamp: unset;
   }
 }
 
-.tab-selected {
-  --uno: "text-$bew-text-1";
+// 向上插入更新的动态时由 getNewerData 手动补偿滚动位置，关闭浏览器滚动锚定避免重复补偿导致下跳
+.moments-pop__list {
+  overflow-anchor: none;
+  overscroll-behavior: contain;
 
-  &::after {
-    --uno: "scale-x-80 opacity-40";
+  &--has-floating-action {
+    padding-bottom: var(--bew-space-12);
   }
 }
 
-.moments-pop__cover {
-  overflow: visible;
-}
-
-.moments-pop__copy {
+.moments-pop__jump-latest-bar {
+  position: absolute;
+  right: 0;
+  bottom: var(--bew-space-3);
+  left: 0;
+  z-index: 3;
   display: flex;
-  flex-direction: column;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.moments-pop__jump-latest-btn {
+  display: inline-flex;
+  min-height: 30px;
+  align-items: center;
+  gap: var(--bew-space-1);
+  padding: var(--bew-space-1) var(--bew-space-3);
+  color: var(--bew-text-1);
+  background: var(--bew-elevated-solid);
+  border: 1px solid var(--bew-border-color);
+  border-radius: var(--bew-badge-radius);
+  box-shadow: var(--bew-shadow-2), var(--bew-shadow-edge-glow-1);
+  font-size: var(--bew-font-size-caption);
+  font-weight: var(--bew-font-weight-semibold);
+  line-height: var(--bew-line-height-caption);
+  cursor: pointer;
+  pointer-events: auto;
+  transition:
+    color var(--bew-duration-fast, 150ms) var(--bew-ease-standard, ease),
+    border-color var(--bew-duration-fast, 150ms) var(--bew-ease-standard, ease),
+    background-color var(--bew-duration-fast, 150ms) var(--bew-ease-standard, ease),
+    transform var(--bew-duration-fast, 150ms) var(--bew-ease-emphasized, ease);
+
+  &:hover:not(:disabled) {
+    color: var(--bew-theme-color);
+    border-color: var(--bew-theme-color-60);
+    background: color-mix(in oklab, var(--bew-elevated-solid) 90%, var(--bew-theme-color) 10%);
+  }
+
+  &:active:not(:disabled) {
+    transform: translateY(1px);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--bew-theme-color);
+    outline-offset: var(--bew-space-0-5);
+  }
+
+  &:disabled {
+    opacity: 0.6;
+    cursor: not-allowed;
+  }
+}
+
+.moments-pop__jump-latest-icon {
+  width: var(--bew-icon-size-sm);
+  height: var(--bew-icon-size-sm);
+  color: var(--bew-theme-color);
+  flex: none;
+}
+
+.moments-pop__jump-latest-badge {
+  display: inline-flex;
+  min-width: 18px;
+  height: 18px;
+  align-items: center;
+  justify-content: center;
+  padding: 0 var(--bew-space-1);
+  color: #fff;
+  background: var(--bew-theme-color);
+  border-radius: var(--bew-badge-radius);
+  font-size: var(--bew-font-size-caption);
+  font-weight: var(--bew-font-weight-semibold);
+  line-height: 1;
+}
+
+// 卡片的 duration-300 使 transition-property 为 all，TransitionGroup 会据此给已有卡片做 move 过渡：
+// 向上插入后卡片从旧位置滑向新位置，叠加滚动补偿表现为先上跳再下滑。关闭 move 过渡让卡片原地不动
+.moments-pop__item-no-move {
+  transition: none;
+}
+
+.moments-pop__last-seen {
+  display: flex;
+  align-items: center;
+  gap: var(--bew-space-2);
+  padding: var(--bew-space-1) var(--bew-space-2);
+  color: var(--bew-theme-color);
+  font-size: var(--bew-font-size-caption);
+  font-weight: var(--bew-font-weight-medium);
+  white-space: nowrap;
+
+  &::before,
+  &::after {
+    flex: 1;
+    height: 1px;
+    background: var(--bew-border-color);
+    content: '';
+  }
 }
 
 .moments-pop__byline {
   margin-top: auto;
   padding-top: var(--bew-space-1);
-}
-
-// 标题字号/行高沿用全局 --bew-top-bar-media-title-*（14/20，与收藏、历史、
-// 稍后再看 Pop 共用），此处仅解除两行截断以完整展示。
-.moments-pop .moments-pop__title {
-  display: block;
-  overflow: visible;
-  text-overflow: unset;
-  -webkit-line-clamp: unset;
-  line-clamp: unset;
 }
 
 .moments-pop__author {
@@ -398,10 +619,5 @@ defineExpose({
   white-space: nowrap;
   -webkit-line-clamp: unset;
   line-clamp: unset;
-}
-
-.moments-pop__watch-later :deep(.b-tooltip--placement-left) {
-  top: 50%;
-  transform: translateY(-50%);
 }
 </style>

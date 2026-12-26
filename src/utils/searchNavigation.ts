@@ -1,5 +1,12 @@
+import { IFRAME_SEARCH_NAVIGATION } from '~/constants/globalEvents'
 import { settings } from '~/logic'
-import { isActualHomepage, isHomePage, isInIframe } from '~/utils/main'
+import {
+  isActualHomepage,
+  isHomePage,
+  isInIframe,
+  isVideoOrBangumiPage,
+  isVideoPlaybackPage,
+} from '~/utils/main'
 import { openLinkInBackground } from '~/utils/tabs'
 
 const NATIVE_SEARCH_CATEGORY_BY_PATH: Record<string, string> = {
@@ -15,8 +22,7 @@ const NATIVE_SEARCH_CATEGORY_BY_PATH: Record<string, string> = {
 }
 
 export function shouldUsePluginSearchResultsPage(): boolean {
-  return settings.value.usePluginSearchResultsPage
-    && !settings.value.useOriginalBilibiliHomepage
+  return settings.value.usePluginSearchResultsPage && !settings.value.useOriginalBilibiliHomepage
 }
 
 /**
@@ -29,8 +35,7 @@ export function buildNativeSearchUrl(keyword: string): string {
   const normalized = keyword.trim()
   const targetUrl = new URL('https://search.bilibili.com/all')
 
-  if (normalized)
-    targetUrl.searchParams.set('keyword', normalized)
+  if (normalized) targetUrl.searchParams.set('keyword', normalized)
 
   return targetUrl.toString()
 }
@@ -56,39 +61,66 @@ const PLUGIN_SEARCH_RESET_PARAMS = [
   'search_type',
   'live_room_order',
   'live_user_order',
+  'tab',
+  'view',
 ] as const
+
+interface CommittedHistoryEventDetail {
+  committed: true
+}
+
+export function isCommittedHistoryNavigationEvent(event: Event): boolean {
+  return (
+    event instanceof CustomEvent &&
+    typeof event.detail === 'object' &&
+    event.detail !== null &&
+    (event.detail as Partial<CommittedHistoryEventDetail>).committed === true
+  )
+}
+
+export function dispatchCommittedPushStateEvent(): void {
+  window.dispatchEvent(
+    new CustomEvent<CommittedHistoryEventDetail>('pushstate', {
+      detail: { committed: true },
+    }),
+  )
+}
 
 /**
  * 开启插件搜索结果页时，在当前插件首页就地切到搜索结果，
  * 或从其他 B 站页面跳到插件搜索结果。返回 true 表示已接管导航。
  */
 export function navigateToPluginSearchResults(keyword: string): boolean {
-  if (!shouldUsePluginSearchResultsPage())
-    return false
+  if (!shouldUsePluginSearchResultsPage()) return false
 
   const normalized = keyword.trim()
-  if (!normalized)
-    return false
+  if (!normalized) return false
 
   const targetUrl = `https://www.bilibili.com/?page=SearchResults&keyword=${encodeURIComponent(normalized)}`
 
+  if (isInIframe()) {
+    // 抽屉的 sandbox 禁止直接导航顶层窗口，由持有 iframe 的父页面处理。
+    window.parent.postMessage({ type: IFRAME_SEARCH_NAVIGATION, keyword: normalized }, '*')
+    return true
+  }
+
   if (!isHomePage()) {
-    if (isInIframe())
-      window.top?.location.assign(targetUrl)
-    else
-      window.location.assign(targetUrl)
+    window.location.assign(targetUrl)
     return true
   }
 
   const params = new URLSearchParams(window.location.search)
   params.set('page', 'SearchResults')
   params.set('keyword', normalized)
-  for (const key of PLUGIN_SEARCH_RESET_PARAMS)
-    params.delete(key)
+  for (const key of PLUGIN_SEARCH_RESET_PARAMS) params.delete(key)
 
   window.history.pushState({}, '', `${window.location.pathname}?${params.toString()}`)
-  window.dispatchEvent(new Event('pushstate'))
+  dispatchCommittedPushStateEvent()
   return true
+}
+
+function isCurrentVideoPage(): boolean {
+  return isVideoOrBangumiPage() || isVideoPlaybackPage()
 }
 
 /**
@@ -106,12 +138,10 @@ export function openSearchResults(keyword: string): void {
   }
 
   let target = '_blank'
-  if (mode === 'currentTabIfNotHomepage')
-    target = isActualHomepage() ? '_blank' : '_self'
-  else if (mode === 'currentTabIfHomepage')
-    target = isActualHomepage() ? '_self' : '_blank'
-  else if (mode === 'currentTab')
-    target = '_self'
+  if (mode === 'currentTabIfNotHomepage') target = isActualHomepage() ? '_blank' : '_self'
+  else if (mode === 'currentTabIfHomepage') target = isActualHomepage() ? '_self' : '_blank'
+  else if (mode === 'currentTabIfNotVideoPage') target = isCurrentVideoPage() ? '_blank' : '_self'
+  else if (mode === 'currentTab') target = '_self'
 
   window.open(searchUrl, target)
 }
@@ -124,10 +154,11 @@ export function openSearchResults(keyword: string): void {
 export function navigateToPluginSearchResultsInPlace(keyword: string): boolean {
   const mode = settings.value.searchBarLinkOpenMode
   if (
-    mode === 'newTab'
-    || mode === 'background'
-    || (mode === 'currentTabIfNotHomepage' && isActualHomepage())
-    || (mode === 'currentTabIfHomepage' && !isActualHomepage())
+    mode === 'newTab' ||
+    mode === 'background' ||
+    (mode === 'currentTabIfNotHomepage' && isActualHomepage()) ||
+    (mode === 'currentTabIfHomepage' && !isActualHomepage()) ||
+    (mode === 'currentTabIfNotVideoPage' && isCurrentVideoPage())
   ) {
     return false
   }
@@ -143,15 +174,14 @@ export function getPluginSearchResultsUrl(value: string): string | null {
   try {
     const sourceUrl = new URL(value)
     if (
-      (sourceUrl.protocol !== 'http:' && sourceUrl.protocol !== 'https:')
-      || sourceUrl.hostname !== 'search.bilibili.com'
+      (sourceUrl.protocol !== 'http:' && sourceUrl.protocol !== 'https:') ||
+      sourceUrl.hostname !== 'search.bilibili.com'
     ) {
       return null
     }
 
     const keyword = sourceUrl.searchParams.get('keyword')?.trim()
-    if (!keyword)
-      return null
+    if (!keyword) return null
 
     const targetUrl = new URL('https://www.bilibili.com/')
     targetUrl.searchParams.set('page', 'SearchResults')
@@ -159,12 +189,10 @@ export function getPluginSearchResultsUrl(value: string): string | null {
 
     const nativeCategory = sourceUrl.pathname.split('/').filter(Boolean)[0]?.toLowerCase()
     const pluginCategory = nativeCategory && NATIVE_SEARCH_CATEGORY_BY_PATH[nativeCategory]
-    if (pluginCategory)
-      targetUrl.searchParams.set('category', pluginCategory)
+    if (pluginCategory) targetUrl.searchParams.set('category', pluginCategory)
 
     return targetUrl.toString()
-  }
-  catch {
+  } catch {
     return null
   }
 }

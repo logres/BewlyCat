@@ -3,7 +3,7 @@ import type { Video } from '~/components/VideoCard/types'
 
 const props = defineProps<{
   modelValue: boolean
-  video: Video
+  video: Pick<Video, 'author'>
 }>()
 
 const emit = defineEmits<{
@@ -45,7 +45,7 @@ function handleClose() {
       <p text="$bew-text-1">
         {{ $t('video_card.follow_user_confirm.message', { name: authorName }) }}
       </p>
-      <p text="$bew-text-3 sm">
+      <p class="bew-control-text" text="$bew-text-2">
         {{ $t('video_card.follow_user_confirm.warning') }}
       </p>
     </div>

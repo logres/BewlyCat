@@ -1,78 +1,140 @@
 <script setup lang="ts">
 import { useI18n } from 'vue-i18n'
 
-import Input from '~/components/Input.vue'
-import Radio from '~/components/Radio.vue'
 import Select from '~/components/Select.vue'
+import Slider from '~/components/Slider.vue'
+import { useConfirmDialog } from '~/composables/useConfirmDialog'
 import { settings } from '~/logic'
-import type { TabsPosition } from '~/logic/storage'
+import type { MomentsGridColumns, TabsPosition } from '~/logic/storage'
+import { momentsPresets, momentsSizeLimits } from '~/utils/momentsLayout'
 
 import SettingsItem from '../../components/SettingsItem.vue'
 import SettingsItemGroup from '../../components/SettingsItemGroup.vue'
-import SettingsSegmentedControl from '../../components/SettingsSegmentedControl.vue'
+import SettingsSearchContainer from '../../components/SettingsSearchContainer.vue'
+import SettingsSelectRow from '../../components/SettingsSelectRow.vue'
+import SettingsSwitch from '../../components/SettingsSwitch.vue'
 import SettingsToggleTag from '../../components/SettingsToggleTag.vue'
-import WantedUsersManager from './WantedUsersManager.vue'
+import VideoPreviewOptions from '../../components/VideoPreviewOptions.vue'
+import MomentFilterSettings from './MomentFilterSettings.vue'
+import PinnedGroupsManager from './PinnedGroupsManager.vue'
+import PinnedUsersManager from './PinnedUsersManager.vue'
+
+const props = withDefaults(
+  defineProps<{
+    /** all: 完整动态设置页；bewly: 仅 Bewly 动态页与过滤；original: 仅原版动态页与过滤。 */
+    scope?: 'all' | 'bewly' | 'original'
+  }>(),
+  {
+    scope: 'all',
+  },
+)
 
 const { t } = useI18n()
+const { confirm: showConfirmDialog } = useConfirmDialog()
 
-type MomentToggleSetting
-  = | 'originalMomentsShowUserCard'
-    | 'originalMomentsShowLiveList'
-    | 'originalMomentsShowCommunityCenter'
-    | 'originalMomentsShowHotSearch'
-    | 'originalMomentsShowUpList'
-    | 'momentsSidebarShowUserCard'
-    | 'momentsSidebarShowPublish'
-    | 'momentsSidebarShowLive'
-    | 'momentsSidebarShowHotSearch'
-    | 'momentsShowUpList'
-    | 'momentsFilterUpRecommendation'
-    | 'momentsHideChargeExclusive'
-    | 'momentsHideVideoReservation'
-    | 'momentsHideLiveReservation'
-    | 'momentsHideLiveDynamics'
-    | 'momentsHideVideoDynamics'
-    | 'momentsHideDrawDynamics'
-    | 'momentsHideUgcSeasonDynamics'
-    | 'momentsHideForwardDynamics'
-    | 'momentsHidePgcDynamics'
-    | 'momentsHideArticleDynamics'
+const showBewlySections = computed(
+  () => props.scope !== 'original' && !settings.value.useOriginalBilibiliHomepage,
+)
+const showOriginalSections = computed(() => props.scope !== 'bewly')
 
-interface MomentTagOption {
-  setting: MomentToggleSetting
-  label: string
-  icon: string
-}
+const pluginComponentOptions = [
+  {
+    setting: 'momentsSidebarShowUserCard',
+    labelKey: 'settings.moments_show_user_card',
+    icon: 'i-tabler-user-square-rounded',
+  },
+  {
+    setting: 'momentsSidebarShowPublish',
+    labelKey: 'settings.moments_show_publish',
+    icon: 'i-tabler-edit',
+  },
+  {
+    setting: 'momentsSidebarShowLive',
+    labelKey: 'settings.moments_show_live',
+    icon: 'i-tabler-live-photo',
+  },
+  {
+    setting: 'momentsSidebarShowHotSearch',
+    labelKey: 'settings.moments_show_hot_search',
+    icon: 'i-tabler-flame',
+  },
+  {
+    setting: 'momentsShowUpList',
+    labelKey: 'settings.moments_show_up_list',
+    icon: 'i-tabler-users',
+  },
+  {
+    setting: 'momentsShowPinnedUsers',
+    labelKey: 'settings.moments_show_pinned_users',
+    icon: 'i-tabler-pin',
+  },
+  {
+    setting: 'momentsShowPinnedGroups',
+    labelKey: 'settings.moments_show_pinned_groups',
+    icon: 'i-tabler-folder',
+  },
+] as const
 
-const originalComponentOptions = computed<MomentTagOption[]>(() => [
-  { setting: 'originalMomentsShowUserCard', label: t('settings.original_moments_show_user_card'), icon: 'i-tabler-user-square-rounded' },
-  { setting: 'originalMomentsShowLiveList', label: t('settings.original_moments_show_live_list'), icon: 'i-tabler-live-photo' },
-  { setting: 'originalMomentsShowCommunityCenter', label: t('settings.original_moments_show_community_center'), icon: 'i-tabler-layout-dashboard' },
-  { setting: 'originalMomentsShowHotSearch', label: t('settings.original_moments_show_hot_search'), icon: 'i-tabler-flame' },
-  { setting: 'originalMomentsShowUpList', label: t('settings.original_moments_show_up_list'), icon: 'i-tabler-users' },
+const originalComponentOptions = computed(() => [
+  {
+    setting: 'originalMomentsShowUserCard' as const,
+    label: t('settings.original_moments_show_user_card'),
+    labelKey: 'settings.original_moments_show_user_card',
+    icon: 'i-tabler-user-square-rounded',
+  },
+  {
+    setting: 'originalMomentsShowLiveList' as const,
+    label: t('settings.original_moments_show_live_list'),
+    labelKey: undefined,
+    icon: 'i-tabler-live-photo',
+  },
+  {
+    setting: 'originalMomentsShowCommunityCenter' as const,
+    label: t('settings.original_moments_show_community_center'),
+    labelKey: undefined,
+    icon: 'i-tabler-layout-dashboard',
+  },
+  {
+    setting: 'originalMomentsShowHotSearch' as const,
+    label: t('settings.original_moments_show_hot_search'),
+    labelKey: 'settings.original_moments_show_hot_search',
+    icon: 'i-tabler-flame',
+  },
+  {
+    setting: 'originalMomentsShowUpList' as const,
+    label: t('settings.original_moments_show_up_list'),
+    labelKey: undefined,
+    icon: 'i-tabler-users',
+  },
 ])
 
-const pluginComponentOptions = computed<MomentTagOption[]>(() => [
-  { setting: 'momentsSidebarShowUserCard', label: t('settings.moments_show_user_card'), icon: 'i-tabler-user-square-rounded' },
-  { setting: 'momentsSidebarShowPublish', label: t('settings.moments_show_publish'), icon: 'i-tabler-edit' },
-  { setting: 'momentsSidebarShowLive', label: t('settings.moments_show_live'), icon: 'i-tabler-live-photo' },
-  { setting: 'momentsSidebarShowHotSearch', label: t('settings.moments_show_hot_search'), icon: 'i-tabler-flame' },
-  { setting: 'momentsShowUpList', label: t('settings.moments_show_up_list'), icon: 'i-tabler-users' },
-])
+const presetOptions = computed(() =>
+  momentsPresets.map((value) => ({
+    value,
+    label: t(`settings.moments_preset_${value}`),
+  })),
+)
+const sizeOptions = computed(
+  () =>
+    [
+      { key: 'sidebarWidth', label: t('settings.moments_sidebar_width') },
+      { key: 'pageMaxWidth', label: t('settings.moments_page_max_width') },
+    ] as const,
+)
 
-const pluginFilterOptions = computed<MomentTagOption[]>(() => [
-  { setting: 'momentsHideVideoDynamics', label: t('settings.moments_filter_video_dynamic'), icon: 'i-tabler-player-play' },
-  { setting: 'momentsHideDrawDynamics', label: t('settings.moments_filter_draw_dynamic'), icon: 'i-tabler-photo' },
-  { setting: 'momentsHideUgcSeasonDynamics', label: t('settings.moments_filter_ugc_season_dynamic'), icon: 'i-tabler-stack' },
-  { setting: 'momentsHideForwardDynamics', label: t('settings.moments_filter_forward_dynamic'), icon: 'i-tabler-repeat' },
-  { setting: 'momentsHidePgcDynamics', label: t('settings.moments_filter_pgc_dynamic'), icon: 'i-tabler-device-tv' },
-  { setting: 'momentsHideArticleDynamics', label: t('settings.moments_filter_article_dynamic'), icon: 'i-tabler-news' },
-  { setting: 'momentsFilterUpRecommendation', label: t('settings.moments_filter_up_recommendation_short'), icon: 'i-tabler-sparkles' },
-  { setting: 'momentsHideChargeExclusive', label: t('settings.moments_filter_charge_dynamic'), icon: 'i-tabler-battery-charging' },
-  { setting: 'momentsHideVideoReservation', label: t('settings.moments_filter_video_reservation'), icon: 'i-tabler-calendar-time' },
-  { setting: 'momentsHideLiveReservation', label: t('settings.moments_filter_live_reservation'), icon: 'i-tabler-calendar-event' },
-  { setting: 'momentsHideLiveDynamics', label: t('settings.moments_filter_live_dynamic'), icon: 'i-tabler-broadcast' },
-])
+const cardWidthOptions = computed(() => {
+  const { min, max } = momentsSizeLimits.cardMaxWidth
+  const step = 40
+  const values = new Set(Array.from({ length: (max - min) / step + 1 }, (_, i) => min + i * step))
+  const current = settings.value.momentsLayout.cardMaxWidth
+  if (current) values.add(current)
+  return [
+    { label: t('settings.moments_size_auto'), value: 0 },
+    ...Array.from(values)
+      .sort((a, b) => a - b)
+      .map((value) => ({ label: `${value} px`, value })),
+  ]
+})
 
 const openModeOptions = computed(() => [
   {
@@ -112,12 +174,36 @@ const videoCardOpenModeOptions = computed(() => [
   },
 ])
 
-const gridColumnOptions = computed(() => [
-  { label: t('settings.moments_grid_columns_option', { count: 2 }), value: '2' as const },
-  { label: t('settings.moments_grid_columns_option', { count: 1 }), value: '1' as const },
+// 3、4 列未做适配，需确认后才展开
+const moreGridColumnsUnlocked = ref(
+  settings.value.momentsGridColumns === '3' || settings.value.momentsGridColumns === '4',
+)
+
+const gridColumnOptions = computed<{ label: string; value: MomentsGridColumns | 'more' }[]>(() => [
+  { label: t('settings.moments_grid_columns_option', { count: 2 }), value: '2' },
+  { label: t('settings.moments_grid_columns_option', { count: 1 }), value: '1' },
+  ...(moreGridColumnsUnlocked.value
+    ? [
+        { label: t('settings.moments_grid_columns_option', { count: 3 }), value: '3' as const },
+        { label: t('settings.moments_grid_columns_option', { count: 4 }), value: '4' as const },
+      ]
+    : [{ label: t('settings.moments_grid_columns_more'), value: 'more' as const }]),
 ])
 
-const momentsTabsPositionOptions = computed<{ label: string, value: TabsPosition }[]>(() => [
+async function selectGridColumns(value: MomentsGridColumns | 'more') {
+  if (value !== 'more') {
+    settings.value.momentsGridColumns = value
+    return
+  }
+  if (
+    await showConfirmDialog(t('settings.moments_grid_columns_more_confirm'), {
+      title: t('settings.moments_grid_columns'),
+    })
+  )
+    moreGridColumnsUnlocked.value = true
+}
+
+const momentsTabsPositionOptions = computed<{ label: string; value: TabsPosition }[]>(() => [
   { label: t('common.position.left'), value: 'left' },
   { label: t('common.position.center'), value: 'center' },
 ])
@@ -125,186 +211,203 @@ const momentsTabsPositionOptions = computed<{ label: string, value: TabsPosition
 
 <template>
   <div>
-    <SettingsItemGroup :title="$t('settings.group_original_moments_page')">
+    <template v-if="showBewlySections">
+      <SettingsItemGroup
+        :title="$t('settings.group_new_moments_page')"
+        :desc="$t('settings.group_new_moments_page_desc')"
+        warning-desc
+      >
+        <SettingsItem
+          :title="$t('settings.moments_layout_preset')"
+          :desc="$t('settings.moments_layout_preset_desc')"
+          right-width="auto"
+        >
+          <Select
+            v-model="settings.momentsLayout.preset"
+            :aria-label="$t('settings.moments_layout_preset')"
+            :options="presetOptions"
+            w="180px"
+          />
+        </SettingsItem>
+        <SettingsItem
+          :title="$t('settings.moments_visible_components')"
+          :desc="$t('settings.moments_visible_components_plugin_desc')"
+        >
+          <template #bottom>
+            <SettingsSearchContainer
+              class="moment-setting-tags"
+              role="group"
+              :aria-label="$t('settings.moments_visible_components')"
+            >
+              <SettingsToggleTag
+                v-for="option in pluginComponentOptions"
+                :key="option.setting"
+                :model-value="settings[option.setting] ?? settings.momentsShowUpList"
+                @update:model-value="settings[option.setting] = $event"
+                :label="t(option.labelKey)"
+                :icon="option.icon"
+                :data-settings-key="option.labelKey"
+                :search-key="option.labelKey"
+                searchable
+              />
+            </SettingsSearchContainer>
+          </template>
+        </SettingsItem>
+        <SettingsItem
+          :title="$t('settings.moments_grid_columns')"
+          :desc="$t('settings.moments_grid_columns_desc')"
+          right-width="auto"
+        >
+          <Select
+            :model-value="settings.momentsGridColumns"
+            :aria-label="$t('settings.moments_grid_columns')"
+            :options="gridColumnOptions"
+            w="160px"
+            @update:model-value="selectGridColumns"
+          />
+        </SettingsItem>
+        <SettingsItem v-for="item in sizeOptions" :key="item.key" :title="item.label">
+          <Slider
+            v-model="settings.momentsLayout[item.key]"
+            v-bind="momentsSizeLimits[item.key]"
+            :aria-label="item.label"
+            editable
+            unit="px"
+          />
+        </SettingsItem>
+        <SettingsItem :title="$t('settings.moments_card_max_width')" right-width="auto">
+          <Select
+            v-model="settings.momentsLayout.cardMaxWidth"
+            :aria-label="$t('settings.moments_card_max_width')"
+            :options="cardWidthOptions"
+            w="160px"
+          />
+        </SettingsItem>
+        <SettingsItem :title="$t('settings.moments_tabs_position')" right-width="auto">
+          <Select
+            v-model="settings.momentsTabsPosition"
+            :aria-label="$t('settings.moments_tabs_position')"
+            :options="momentsTabsPositionOptions"
+            w="160px"
+          />
+        </SettingsItem>
+        <SettingsSwitch
+          :title="$t('settings.moments_start_from_last_seen')"
+          :desc="$t('settings.moments_start_from_last_seen_desc')"
+          v-model="settings.momentsStartFromLastSeen"
+        />
+        <SettingsSwitch
+          :title="$t('settings.moments_enable_live_preview')"
+          v-model="settings.momentsEnableLivePreview"
+        />
+        <VideoPreviewOptions
+          v-model="settings.momentsEnableVideoPreview"
+          :title="$t('settings.moments_enable_video_preview')"
+          :desc="$t('settings.moments_enable_video_preview_desc')"
+          v-model:controls="settings.momentsEnableVideoControls"
+          v-model:delayed="settings.momentsVideoPreviewDelayed"
+          v-model:cover-only="settings.momentsOnlyCoverVideoPreview"
+          v-model:swipe-seek="settings.momentsEnableVideoPreviewSwipeSeek"
+        />
+      </SettingsItemGroup>
+
+      <SettingsItemGroup :title="$t('settings.moments_card_opening')">
+        <SettingsSelectRow
+          v-model="settings.momentsCardOpenMode"
+          :title="$t('settings.moments_card_open_mode')"
+          :label="$t('settings.moments_card_open_mode_label')"
+          :desc="$t('settings.moments_card_open_mode_desc')"
+          :options="openModeOptions"
+        />
+        <SettingsSelectRow
+          v-model="settings.momentsVideoCardOpenMode"
+          :title="$t('settings.moments_video_card_open_mode')"
+          :label="$t('settings.moments_video_card_open_mode_label')"
+          :desc="$t('settings.moments_video_card_open_mode_desc')"
+          :options="videoCardOpenModeOptions"
+        />
+      </SettingsItemGroup>
+    </template>
+
+    <SettingsItemGroup
+      v-if="showOriginalSections"
+      :title="$t('settings.group_original_moments_page')"
+    >
       <SettingsItem
         :title="$t('settings.moments_visible_components')"
         :desc="$t('settings.moments_visible_components_original_desc')"
       >
         <template #bottom>
-          <div class="moment-setting-tags" role="group" :aria-label="$t('settings.moments_visible_components')">
+          <SettingsSearchContainer
+            class="moment-setting-tags"
+            role="group"
+            :aria-label="$t('settings.moments_visible_components')"
+          >
             <SettingsToggleTag
               v-for="option in originalComponentOptions"
               :key="option.setting"
               v-model="settings[option.setting]"
               :label="option.label"
               :icon="option.icon"
+              :data-settings-key="option.labelKey"
+              :search-key="option.labelKey"
+              searchable
             />
-          </div>
+          </SettingsSearchContainer>
         </template>
       </SettingsItem>
+      <SettingsSwitch
+        :title="$t('settings.original_moments_show_fold_comments_button')"
+        :desc="$t('settings.original_moments_show_fold_comments_button_desc')"
+        v-model="settings.originalMomentsShowFoldCommentsButton"
+      />
+      <SettingsSwitch
+        :title="$t('settings.original_moments_click_blank_to_fold_comments')"
+        :desc="$t('settings.original_moments_click_blank_to_fold_comments_desc')"
+        v-model="settings.originalMomentsClickBlankToFoldComments"
+      />
     </SettingsItemGroup>
 
-    <SettingsItemGroup
-      :title="$t('settings.group_new_moments_page')"
-      :desc="$t('settings.group_new_moments_page_desc')"
-      warning-desc
-    >
-      <SettingsItem
-        :title="$t('settings.moments_visible_components')"
-        :desc="$t('settings.moments_visible_components_plugin_desc')"
-      >
-        <template #bottom>
-          <div class="moment-setting-tags" role="group" :aria-label="$t('settings.moments_visible_components')">
-            <SettingsToggleTag
-              v-for="option in pluginComponentOptions"
-              :key="option.setting"
-              v-model="settings[option.setting]"
-              :label="option.label"
-              :icon="option.icon"
-            />
-          </div>
-        </template>
-      </SettingsItem>
-      <SettingsItem
-        :title="$t('settings.moments_grid_columns')"
-        :desc="$t('settings.moments_grid_columns_desc')"
-        right-width="auto"
-      >
-        <SettingsSegmentedControl
-          v-model="settings.momentsGridColumns"
-          :label="$t('settings.moments_grid_columns')"
-          :options="gridColumnOptions"
-        />
-      </SettingsItem>
-      <SettingsItem :title="$t('settings.moments_tabs_position')" right-width="auto">
-        <SettingsSegmentedControl
-          v-model="settings.momentsTabsPosition"
-          :label="$t('settings.moments_tabs_position')"
-          :options="momentsTabsPositionOptions"
-        />
-      </SettingsItem>
-      <SettingsItem
-        :title="$t('settings.moments_enable_live_preview')"
-        :desc="$t('settings.moments_enable_live_preview_desc')"
-        right-width="auto"
-      >
-        <Radio v-model="settings.momentsEnableLivePreview" />
-      </SettingsItem>
-      <SettingsItem
-        :title="$t('settings.moments_enable_video_preview')"
-        :desc="$t('settings.moments_enable_video_preview_desc')"
-        right-width="auto"
-      >
-        <Radio v-model="settings.momentsEnableVideoPreview" />
-      </SettingsItem>
-      <template v-if="settings.momentsEnableVideoPreview">
-        <SettingsItem :title="$t('settings.enable_video_ctrl_bar_on_video_card')" right-width="auto">
-          <Radio v-model="settings.momentsEnableVideoControls" />
-        </SettingsItem>
-        <SettingsItem
-          :title="$t('settings.video_preview_swipe_seek')"
-          :desc="$t('settings.video_preview_swipe_seek_desc')"
-          right-width="auto"
-        >
-          <Radio v-model="settings.momentsEnableVideoPreviewSwipeSeek" />
-        </SettingsItem>
-        <SettingsItem :title="$t('settings.hover_video_card_delayed')" right-width="auto">
-          <Radio v-model="settings.momentsVideoPreviewDelayed" />
-        </SettingsItem>
-        <SettingsItem :title="$t('settings.only_cover_video_preview')" right-width="auto">
-          <Radio v-model="settings.momentsOnlyCoverVideoPreview" />
-        </SettingsItem>
-      </template>
-      <SettingsItem
-        :title="$t('settings.moments_filtered_types')"
-        :desc="$t('settings.moments_filtered_types_desc')"
-      >
-        <template #bottom>
-          <div class="moment-setting-tags moment-setting-tags--filters" role="group" :aria-label="$t('settings.moments_filtered_types')">
-            <SettingsToggleTag
-              v-for="option in pluginFilterOptions"
-              :key="option.setting"
-              v-model="settings[option.setting]"
-              :label="option.label"
-              :icon="option.icon"
-              inverted
-              :show-state-icon="false"
-            />
-          </div>
-        </template>
-      </SettingsItem>
-      <SettingsItem
-        :title="$t('settings.moments_keyword_filter')"
-        :desc="$t('settings.moments_keyword_filter_desc')"
-        right-width="auto"
-      >
-        <div
-          class="moment-keyword-filter"
-          :class="{ 'moment-keyword-filter--enabled': settings.momentsEnableKeywordFilter }"
-        >
-          <Input
-            v-if="settings.momentsEnableKeywordFilter"
-            v-model="settings.momentsBlockedKeywords"
-            :placeholder="$t('settings.moments_keyword_filter_placeholder')"
-            class="moment-keyword-filter__input"
-          />
-          <Radio v-model="settings.momentsEnableKeywordFilter" />
-        </div>
-      </SettingsItem>
-      <SettingsItem
-        :title="$t('settings.moments_card_open_mode')"
-        :desc="$t('settings.moments_card_open_mode_desc')"
-        right-width="auto"
-      >
-        <Select
-          v-model="settings.momentsCardOpenMode"
-          :options="openModeOptions"
-          w="180px"
-        />
-      </SettingsItem>
-      <SettingsItem
-        :title="$t('settings.moments_video_card_open_mode')"
-        :desc="$t('settings.moments_video_card_open_mode_desc')"
-        right-width="auto"
-      >
-        <Select
-          v-model="settings.momentsVideoCardOpenMode"
-          :options="videoCardOpenModeOptions"
-          w="180px"
-        />
-      </SettingsItem>
-    </SettingsItemGroup>
+    <MomentFilterSettings>
+      <SettingsSwitch
+        v-if="showBewlySections"
+        :title="$t('settings.moments_show_filter_entry')"
+        :desc="$t('settings.moments_show_filter_entry_desc')"
+        v-model="settings.momentsShowFilterEntry"
+      />
+      <SettingsSwitch
+        v-if="showOriginalSections"
+        :title="$t('settings.original_moments_use_bewly_filters')"
+        :desc="$t('settings.original_moments_use_bewly_filters_desc')"
+        v-model="settings.originalMomentsUseBewlyFilters"
+      />
+    </MomentFilterSettings>
 
-    <SettingsItemGroup
-      :title="$t('settings.group_moments_wanted_users')"
-      :desc="$t('settings.group_moments_wanted_users_desc')"
-      icon="i-tabler-star-filled"
-    >
-      <SettingsItem
-        :title="$t('settings.moments_enable_wanted_filter')"
-        :desc="$t('settings.moments_enable_wanted_filter_desc')"
-        right-width="auto"
+    <template v-if="showBewlySections">
+      <SettingsItemGroup
+        :title="$t('settings.group_moments_pinned_groups')"
+        :desc="$t('settings.group_moments_pinned_groups_desc')"
+        icon="i-tabler-folders"
       >
-        <Radio v-model="settings.momentsEnableWantedFilter" />
-      </SettingsItem>
-      <SettingsItem :title="$t('settings.moments_wanted_users')">
-        <template #bottom>
-          <WantedUsersManager mode="wanted" />
-        </template>
-      </SettingsItem>
-    </SettingsItemGroup>
+        <SettingsItem :title="$t('settings.moments_pinned_groups')">
+          <template #bottom>
+            <PinnedGroupsManager />
+          </template>
+        </SettingsItem>
+      </SettingsItemGroup>
 
-    <SettingsItemGroup
-      :title="$t('settings.group_moments_pinned_users')"
-      :desc="$t('settings.group_moments_pinned_users_desc')"
-      icon="i-tabler-pin-filled"
-    >
-      <SettingsItem :title="$t('settings.moments_pinned_users')">
-        <template #bottom>
-          <WantedUsersManager mode="pinned" />
-        </template>
-      </SettingsItem>
-    </SettingsItemGroup>
+      <SettingsItemGroup
+        :title="$t('settings.group_moments_pinned_users')"
+        :desc="$t('settings.group_moments_pinned_users_desc')"
+        icon="i-tabler-pin-filled"
+      >
+        <SettingsItem :title="$t('settings.moments_pinned_users')">
+          <template #bottom>
+            <PinnedUsersManager />
+          </template>
+        </SettingsItem>
+      </SettingsItemGroup>
+    </template>
   </div>
 </template>
 
@@ -312,28 +415,6 @@ const momentsTabsPositionOptions = computed<{ label: string, value: TabsPosition
 .moment-setting-tags {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
-}
-
-.moment-keyword-filter {
-  display: flex;
   gap: var(--bew-space-2);
-  align-items: center;
-  justify-content: flex-end;
-
-  &--enabled {
-    width: min(360px, 40vw);
-  }
-
-  &__input {
-    flex: 1;
-    min-width: 0;
-  }
-}
-
-@media (max-width: 640px) {
-  .moment-keyword-filter--enabled {
-    width: min(280px, 48vw);
-  }
 }
 </style>

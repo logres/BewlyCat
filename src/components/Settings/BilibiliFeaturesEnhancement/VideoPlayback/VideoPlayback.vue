@@ -1,140 +1,216 @@
 <script lang="ts" setup>
+import { useEventListener } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
+import { useToast } from 'vue-toastification'
 
-import Radio from '~/components/Radio.vue'
+import Button from '~/components/Button.vue'
+import Input from '~/components/Input.vue'
 import Select from '~/components/Select.vue'
+import { useBewlyApp } from '~/composables/useAppProvider'
 import { settings } from '~/logic'
-import type { PlayerDefaultState, VideoPlayerModeContext, VideoPlayerScrollMode } from '~/logic/storage'
+import type {
+  PlayerDefaultState,
+  VideoPlayerModeContext,
+  VideoScreenshotAction,
+} from '~/logic/storage'
+import type { DownloadsPermissionStatus } from '~/utils/videoScreenshotDownload'
+import {
+  canRequestDownloadsPermissionDirectly,
+  getDownloadsPermissionStatus,
+  normalizeVideoScreenshotSubfolder,
+  openDownloadsPermissionPage,
+  subscribeDownloadsPermissionChanges,
+} from '~/utils/videoScreenshotDownload'
 
+import SettingsGrid from '../../components/SettingsGrid.vue'
 import SettingsItem from '../../components/SettingsItem.vue'
 import SettingsItemGroup from '../../components/SettingsItemGroup.vue'
-import SettingsItemSubgroup from '../../components/SettingsItemSubgroup.vue'
-import SettingsToggleTag from '../../components/SettingsToggleTag.vue'
-import VolumeBalance from '../VolumeBalance/VolumeBalance.vue'
+import SettingsSwitch from '../../components/SettingsSwitch.vue'
+import PlaybackRate from './PlaybackRate.vue'
+import PlayerModeControls from './PlayerModeControls.vue'
 
 const { t } = useI18n()
+const toast = useToast()
+const { openSettings } = useBewlyApp()
 
-const bewlyWidescreenSidebarPositionOptions = computed(() => {
-  return [
-    {
-      label: t('settings.video_player_mode.bewly_widescreen_sidebar_position_left'),
-      value: 'left',
-    },
-    {
-      label: t('settings.video_player_mode.bewly_widescreen_sidebar_position_right'),
-      value: 'right',
-    },
-  ]
-})
+function openBewlyWidescreenSettings() {
+  openSettings({
+    menu: 'Playback',
+    secondaryPage: 'bewly-widescreen',
+    targetTitleKey: 'settings.show_bewly_widescreen_button',
+  })
+}
 
-const bewlyWidescreenVideoAlignmentOptions = computed(() => {
-  return [
-    {
-      label: t('settings.video_player_mode.bewly_widescreen_video_alignment_sidebar'),
-      value: 'sidebar',
-    },
-    {
-      label: t('settings.video_player_mode.bewly_widescreen_video_alignment_viewport'),
-      value: 'viewport',
-    },
-  ]
-})
-
-// 沿用原设置值以兼容已有配置：video 表示启用自动收起，sidebar 表示始终完整显示。
-const bewlyWidescreenAutoCollapseSidebar = computed({
-  get: () => settings.value.bewlyWidescreenSidebarPriority === 'video',
-  set: (enabled: boolean) => {
-    settings.value = {
-      ...settings.value,
-      bewlyWidescreenSidebarPriority: enabled ? 'video' : 'sidebar',
-      enableBewlyWidescreenSidebarResize: enabled ? false : settings.value.enableBewlyWidescreenSidebarResize,
-    }
-  },
-})
-
-const bewlyWidescreenSidebarResize = computed({
-  get: () => settings.value.enableBewlyWidescreenSidebarResize,
-  set: (enabled: boolean) => {
-    settings.value = {
-      ...settings.value,
-      enableBewlyWidescreenSidebarResize: enabled,
-      bewlyWidescreenSidebarPriority: enabled ? 'sidebar' : settings.value.bewlyWidescreenSidebarPriority,
-    }
-  },
-})
-
-// 沿用原布尔值：false 为侧栏外区域，true 为整个浏览器窗口。
-const bewlyWidescreenVideoAlignment = computed({
-  get: () => settings.value.bewlyWidescreenCenterVerticalVideo ? 'viewport' : 'sidebar',
-  set: value => settings.value.bewlyWidescreenCenterVerticalVideo = value === 'viewport',
-})
-
-// 视频播放器模式选项
-const videoPlayerModeOptions = computed(() => {
-  return [
-    {
-      label: t('settings.video_player_mode.default'),
-      value: 'default',
-    },
-    {
-      label: t('settings.video_player_mode.web_fullscreen'),
-      value: 'webFullscreen',
-    },
-    {
-      label: t('settings.video_player_mode.widescreen'),
-      value: 'widescreen',
-    },
-    {
-      label: t('settings.video_player_mode.bewly_widescreen'),
-      value: 'bewlyWidescreen',
-    },
-  ]
-})
-
-const videoPlayerModeOverrideOptions = computed(() => [
+const props = withDefaults(
+  defineProps<{
+    /** 仅展示指定场景的播放模式覆盖；传空数组 [] 时隐藏按场景覆盖开关与子组，缺省全部 6 项。 */
+    overrideContexts?: readonly VideoPlayerModeContext[]
+    /** 是否显示竖屏视频缩放按钮；课程页不支持时可设为 false。 */
+    showVerticalVideoZoom?: boolean
+    /** 是否在控制栏按钮组中提供 Bewly 宽屏按钮快捷开关与跳转；视频页「本页相关」已同页展示宽屏卡片时设为 false。 */
+    showBewlyWidescreenShortcut?: boolean
+  }>(),
   {
-    label: t('settings.video_player_mode.inherit'),
-    value: 'inherit',
+    showVerticalVideoZoom: true,
+    showBewlyWidescreenShortcut: true,
   },
-  ...videoPlayerModeOptions.value,
+)
+
+// 截图后行为选项
+const videoScreenshotActionOptions = computed(() => [
+  {
+    label: t('settings.video_screenshot_action_opt.both'),
+    value: 'both' satisfies VideoScreenshotAction,
+  },
+  {
+    label: t('settings.video_screenshot_action_opt.copy'),
+    value: 'copy' satisfies VideoScreenshotAction,
+  },
+  {
+    label: t('settings.video_screenshot_action_opt.download'),
+    value: 'download' satisfies VideoScreenshotAction,
+  },
 ])
 
-const videoPlayerModeContextOptions = computed<{ label: string, value: VideoPlayerModeContext, desc?: string }[]>(() => [
-  { label: t('settings.video_player_mode.context_multipart'), value: 'multipart' },
-  { label: t('settings.video_player_mode.context_collection'), value: 'collection' },
-  { label: t('settings.video_player_mode.context_bangumi'), value: 'bangumi' },
-  { label: t('settings.video_player_mode.context_watch_later'), value: 'watchLater' },
-  { label: t('settings.video_player_mode.context_playlist'), value: 'playlist' },
-  { label: t('settings.video_player_mode.context_moments_dialog'), value: 'momentsDialog', desc: t('settings.video_player_mode.context_moments_dialog_desc') },
-])
+const isScreenshotDownloadEnabled = computed(() => settings.value.videoScreenshotAction !== 'copy')
+const screenshotSubfolder = ref(settings.value.videoScreenshotSubfolder)
+watch(
+  () => settings.value.videoScreenshotSubfolder,
+  (value) => (screenshotSubfolder.value = value),
+)
 
-const videoPlayerScrollModeOptions = computed<{ label: string, value: VideoPlayerScrollMode }[]>(() => [
-  { label: t('settings.video_player_scroll_mode.sending_bar'), value: 'sendingBar' },
-  { label: t('settings.video_player_scroll_mode.player_center'), value: 'playerCenter' },
-])
+function saveScreenshotSubfolder() {
+  const normalized = normalizeVideoScreenshotSubfolder(screenshotSubfolder.value)
+  if (settings.value.videoScreenshotSubfolder !== normalized)
+    settings.value.videoScreenshotSubfolder = normalized
+  screenshotSubfolder.value = normalized
+}
 
-const usesBewlyWidescreen = computed(() => settings.value.defaultVideoPlayerMode === 'bewlyWidescreen'
-  || (settings.value.enableVideoPlayerModeOverrides
-    && Object.values(settings.value.videoPlayerModeOverrides).includes('bewlyWidescreen')))
+const hasCustomScreenshotSaveConfig = computed(
+  () =>
+    Boolean(normalizeVideoScreenshotSubfolder(screenshotSubfolder.value)) ||
+    Boolean(normalizeVideoScreenshotSubfolder(settings.value.videoScreenshotSubfolder)) ||
+    settings.value.videoScreenshotSaveAs,
+)
 
-type ToggleSetting
-  = | 'rememberPlaybackRate'
-    | 'rememberVideoAspectRatio'
-    | 'rememberVideoQuality'
+const downloadsPermissionStatus = ref<DownloadsPermissionStatus | null>(null)
+const requestingDownloadsPermission = ref(false)
+let unsubscribeDownloadsPermission: (() => void) | undefined
 
-interface ToggleTagOption {
+const downloadsPermissionDesc = computed(() => {
+  const status = downloadsPermissionStatus.value
+  if (!status?.supported)
+    return t('settings.video_screenshot_downloads_permission_unsupported_desc')
+  return status.granted
+    ? t('settings.video_screenshot_downloads_permission_granted_desc')
+    : t('settings.video_screenshot_downloads_permission_missing_desc')
+})
+
+async function refreshDownloadsPermissionStatus() {
+  downloadsPermissionStatus.value = await getDownloadsPermissionStatus()
+}
+
+async function handleRequestDownloadsPermission() {
+  if (requestingDownloadsPermission.value) return
+  saveScreenshotSubfolder()
+
+  if (canRequestDownloadsPermissionDirectly()) {
+    requestingDownloadsPermission.value = true
+    try {
+      // 直接在扩展页点击回调中同步触发权限请求，保留用户手势激活。
+      const granted = await browser.permissions.request({ permissions: ['downloads'] })
+      downloadsPermissionStatus.value = { supported: true, granted }
+      if (granted) toast.success(t('settings.video_screenshot_downloads_permission_granted_toast'))
+    } catch (error) {
+      console.error('[BewlyCat] 请求下载权限失败:', error)
+      await refreshDownloadsPermissionStatus()
+    } finally {
+      requestingDownloadsPermission.value = false
+    }
+    return
+  }
+
+  // 内容脚本（页面内设置浮层）无法直接弹出可选权限确认框，打开独立扩展页授权。
+  try {
+    await openDownloadsPermissionPage()
+  } catch (error) {
+    console.error('[BewlyCat] 打开下载权限授权页失败:', error)
+  }
+}
+
+watch(hasCustomScreenshotSaveConfig, (needed) => {
+  if (needed) void refreshDownloadsPermissionStatus()
+})
+
+useEventListener(window, 'focus', () => {
+  if (isScreenshotDownloadEnabled.value && hasCustomScreenshotSaveConfig.value)
+    void refreshDownloadsPermissionStatus()
+})
+
+useEventListener(document, 'visibilitychange', () => {
+  if (
+    document.visibilityState === 'visible' &&
+    isScreenshotDownloadEnabled.value &&
+    hasCustomScreenshotSaveConfig.value
+  ) {
+    void refreshDownloadsPermissionStatus()
+  }
+})
+
+onMounted(() => {
+  void refreshDownloadsPermissionStatus()
+  unsubscribeDownloadsPermission = subscribeDownloadsPermissionChanges((status) => {
+    downloadsPermissionStatus.value = status
+  })
+})
+
+onActivated(() => {
+  void refreshDownloadsPermissionStatus()
+})
+
+onDeactivated(() => {
+  saveScreenshotSubfolder()
+})
+
+onBeforeUnmount(() => {
+  saveScreenshotSubfolder()
+  unsubscribeDownloadsPermission?.()
+  unsubscribeDownloadsPermission = undefined
+})
+
+type ToggleSetting = 'rememberVideoAspectRatio' | 'rememberVideoQuality'
+
+interface PlaybackMemoryOption {
   setting: ToggleSetting
   label: string
   icon: string
 }
 
-const playbackMemoryOptions = computed<ToggleTagOption[]>(() => [
-  { setting: 'rememberPlaybackRate', label: t('settings.remember_playback_rate'), icon: 'i-tabler-gauge' },
-  { setting: 'rememberVideoQuality', label: t('settings.remember_video_quality'), icon: 'i-tabler-badge-hd' },
-  { setting: 'rememberVideoAspectRatio', label: t('settings.remember_video_aspect_ratio'), icon: 'i-tabler-aspect-ratio' },
+const playbackMemoryOptions = computed<PlaybackMemoryOption[]>(() => [
+  {
+    setting: 'rememberVideoQuality',
+    label: t('settings.remember_video_quality'),
+    icon: 'i-tabler-badge-hd',
+  },
+  {
+    setting: 'rememberVideoAspectRatio',
+    label: t('settings.remember_video_aspect_ratio'),
+    icon: 'i-tabler-aspect-ratio',
+  },
 ])
 
-const playerDefaultStateOptions = computed<{ label: string, value: PlayerDefaultState }[]>(() => [
+// B 站自身会记住清晰度，开启插件记忆前先说明适用场景。
+const showVideoQualityMemoryConfirm = ref(false)
+
+function updatePlaybackMemory(setting: ToggleSetting, enabled: boolean) {
+  if (setting === 'rememberVideoQuality' && enabled) {
+    showVideoQualityMemoryConfirm.value = true
+    return
+  }
+  settings.value[setting] = enabled
+}
+
+const playerDefaultStateOptions = computed<{ label: string; value: PlayerDefaultState }[]>(() => [
   { label: t('settings.video_default_state_opt.system'), value: 'system' },
   { label: t('settings.video_default_state_opt.remember'), value: 'remember' },
   { label: t('settings.video_default_state_opt.on'), value: 'on' },
@@ -148,103 +224,11 @@ const playerDefaultStateOptions = computed<{ label: string, value: PlayerDefault
       :title="t('settings.group_player_display_mode')"
       :desc="t('settings.group_player_display_mode_desc')"
     >
-      <SettingsItem :title="$t('settings.video_default_player_mode')" right-width="auto">
-        <Select v-model="settings.defaultVideoPlayerMode" :options="videoPlayerModeOptions" w="160px" />
-      </SettingsItem>
-
-      <SettingsItem
-        v-if="usesBewlyWidescreen"
-        :title="t('settings.video_player_mode.bewly_widescreen_sidebar_position')"
-        right-width="auto"
-      >
-        <Select v-model="settings.bewlyWidescreenSidebarPosition" :options="bewlyWidescreenSidebarPositionOptions" w="160px" />
-      </SettingsItem>
-
-      <SettingsItem
-        v-if="usesBewlyWidescreen"
-        :title="t('settings.video_player_mode.bewly_widescreen_auto_collapse_sidebar')"
-        :desc="t('settings.video_player_mode.bewly_widescreen_auto_collapse_sidebar_desc')"
-        right-width="auto"
-      >
-        <Radio v-model="bewlyWidescreenAutoCollapseSidebar" />
-      </SettingsItem>
-
-      <SettingsItem
-        v-if="usesBewlyWidescreen"
-        :title="t('settings.video_player_mode.bewly_widescreen_video_alignment')"
-        :desc="t('settings.video_player_mode.bewly_widescreen_video_alignment_desc')"
-        right-width="auto"
-      >
-        <Select v-model="bewlyWidescreenVideoAlignment" :options="bewlyWidescreenVideoAlignmentOptions" w="200px" />
-      </SettingsItem>
-
-      <SettingsItem
-        v-if="usesBewlyWidescreen"
-        :title="t('settings.video_player_mode.enable_bewly_widescreen_sidebar_resize')"
-        :desc="t('settings.video_player_mode.enable_bewly_widescreen_sidebar_resize_desc')"
-        right-width="auto"
-      >
-        <Radio v-model="bewlyWidescreenSidebarResize" />
-      </SettingsItem>
-
-      <SettingsItem
-        :title="t('settings.video_player_scroll')"
-        :desc="t('settings.video_player_scroll_desc')"
-        right-width="auto"
-      >
-        <Radio v-model="settings.videoPlayerScroll" />
-      </SettingsItem>
-
-      <SettingsItem
-        v-if="settings.videoPlayerScroll"
-        :title="t('settings.video_player_scroll_mode.title')"
-        right-width="auto"
-      >
-        <Select v-model="settings.videoPlayerScrollMode" :options="videoPlayerScrollModeOptions" w="160px" />
-      </SettingsItem>
-
-      <SettingsItem
-        :title="t('settings.auto_exit_fullscreen_on_end')"
-        :desc="t('settings.auto_exit_fullscreen_on_end_desc')"
-        right-width="auto"
-      >
-        <Radio v-model="settings.autoExitFullscreenOnEnd" />
-      </SettingsItem>
-
-      <SettingsItem
-        :title="t('settings.video_player_mode.enable_overrides')"
-        :desc="t('settings.video_player_mode.enable_overrides_desc')"
-        right-width="auto"
-      >
-        <Radio v-model="settings.enableVideoPlayerModeOverrides" />
-      </SettingsItem>
-
-      <SettingsItemSubgroup
-        v-if="settings.enableVideoPlayerModeOverrides"
-        :title="t('settings.video_player_mode.overrides')"
-        :desc="t('settings.video_player_mode.overrides_desc')"
-      >
-        <SettingsItem
-          v-for="context in videoPlayerModeContextOptions"
-          :key="context.value"
-          :title="context.label"
-          :desc="context.desc"
-          right-width="auto"
-        >
-          <Select
-            v-model="settings.videoPlayerModeOverrides[context.value]"
-            :options="videoPlayerModeOverrideOptions"
-            w="160px"
-          />
-        </SettingsItem>
-      </SettingsItemSubgroup>
+      <PlayerModeControls :override-contexts="props.overrideContexts" />
     </SettingsItemGroup>
 
-    <SettingsItemGroup :title="t('settings.group_player_components')">
-      <SettingsItem
-        :title="t('settings.video_danmaku_default_state')"
-        right-width="auto"
-      >
+    <SettingsItemGroup :title="t('settings.group_danmaku_and_captions')">
+      <SettingsItem :title="t('settings.video_danmaku_default_state')" right-width="auto">
         <Select
           v-model="settings.defaultDanmakuState"
           :options="playerDefaultStateOptions"
@@ -252,95 +236,191 @@ const playerDefaultStateOptions = computed<{ label: string, value: PlayerDefault
         />
       </SettingsItem>
 
-      <SettingsItem
+      <SettingsSwitch
+        :title="t('settings.hide_danmaku_bar')"
+        :desc="t('settings.hide_danmaku_bar_desc')"
+        v-model="settings.hideDanmakuBar"
+      />
+
+      <SettingsSwitch
         :title="t('settings.skip_concise_danmaku')"
         :desc="t('settings.skip_concise_danmaku_desc')"
-        right-width="auto"
-      >
-        <Radio v-model="settings.skipConciseDanmaku" />
-      </SettingsItem>
-
-      <SettingsItem
-        :title="t('settings.video_caption_default_state')"
-        right-width="auto"
-      >
+        v-model="settings.skipConciseDanmaku"
+      />
+      <SettingsItem :title="t('settings.video_caption_default_state')" right-width="auto">
         <Select
           v-model="settings.defaultCaptionState"
           :options="playerDefaultStateOptions"
           w="180px"
         />
       </SettingsItem>
-
-      <SettingsItemSubgroup
-        :title="t('settings.group_playback_memory')"
-        :desc="t('settings.group_playback_memory_desc')"
-      >
-        <div class="video-setting-tags" role="group" :aria-label="t('settings.group_playback_memory')">
-          <SettingsToggleTag
-            v-for="option in playbackMemoryOptions"
-            :key="option.setting"
-            v-model="settings[option.setting]"
-            :label="option.label"
-            :icon="option.icon"
-            :show-state-icon="false"
-          />
-        </div>
-      </SettingsItemSubgroup>
-
-      <SettingsItemSubgroup
-        :title="t('settings.group_video_page_actions')"
-        :desc="t('settings.group_video_page_actions_desc')"
-      >
-        <SettingsItem
-          :title="t('settings.enlarge_favorite_dialog')"
-          :desc="t('settings.enlarge_favorite_dialog_desc')"
-          right-width="auto"
-        >
-          <Radio v-model="settings.enlargeFavoriteDialog" />
-        </SettingsItem>
-
-        <SettingsItem
-          :title="t('settings.external_watch_later_button')"
-          :desc="t('settings.external_watch_later_button_desc')"
-          right-width="auto"
-        >
-          <Radio v-model="settings.externalWatchLaterButton" />
-        </SettingsItem>
-
-        <SettingsItem
-          :title="t('settings.show_vertical_video_zoom_button')"
-          :desc="t('settings.show_vertical_video_zoom_button_desc')"
-          right-width="auto"
-        >
-          <Radio v-model="settings.showVerticalVideoZoomButton" />
-        </SettingsItem>
-
-        <SettingsItem
-          :title="t('settings.show_bewly_widescreen_button')"
-          :desc="t('settings.show_bewly_widescreen_button_desc')"
-          right-width="auto"
-        >
-          <Radio v-model="settings.showBewlyWidescreenButton" />
-        </SettingsItem>
-
-        <SettingsItem
-          :title="t('settings.show_video_screenshot_button')"
-          :desc="t('settings.show_video_screenshot_button_desc')"
-          right-width="auto"
-        >
-          <Radio v-model="settings.showVideoScreenshotButton" />
-        </SettingsItem>
-      </SettingsItemSubgroup>
     </SettingsItemGroup>
-    <VolumeBalance />
+
+    <PlaybackRate />
+
+    <SettingsItemGroup
+      :title="t('settings.group_playback_memory')"
+      :desc="t('settings.group_playback_memory_desc')"
+    >
+      <SettingsGrid role="group" :aria-label="t('settings.group_playback_memory')">
+        <SettingsSwitch
+          v-for="option in playbackMemoryOptions"
+          :key="option.setting"
+          :model-value="settings[option.setting]"
+          :title="option.label"
+          :icon="option.icon"
+          @update:model-value="updatePlaybackMemory(option.setting, $event)"
+        />
+      </SettingsGrid>
+
+      <Dialog
+        v-if="showVideoQualityMemoryConfirm"
+        :title="t('settings.remember_video_quality_confirm_title')"
+        width="420px"
+        append-to-bewly-body
+        @close="showVideoQualityMemoryConfirm = false"
+        @confirm="settings.rememberVideoQuality = true"
+      >
+        <p text="$bew-text-1">
+          {{ t('settings.remember_video_quality_confirm_message') }}
+        </p>
+      </Dialog>
+    </SettingsItemGroup>
+
+    <SettingsItemGroup
+      :title="t('settings.group_video_page_actions')"
+      :desc="t('settings.group_video_page_actions_desc')"
+    >
+      <SettingsSwitch
+        v-if="props.showBewlyWidescreenShortcut"
+        :title="t('settings.show_bewly_widescreen_button')"
+        :desc="t('settings.show_bewly_widescreen_button_desc')"
+        v-model="settings.showBewlyWidescreenButton"
+        exclude-from-search
+      >
+        <template #actions>
+          <Button size="small" type="secondary" @click="openBewlyWidescreenSettings">
+            {{ t('settings.btn.open_settings') }}
+          </Button>
+        </template>
+      </SettingsSwitch>
+
+      <SettingsSwitch
+        v-if="props.showVerticalVideoZoom"
+        :title="t('settings.show_vertical_video_zoom_button')"
+        :desc="t('settings.show_vertical_video_zoom_button_desc')"
+        v-model="settings.showVerticalVideoZoomButton"
+      />
+
+      <SettingsSwitch
+        :title="t('settings.show_video_screenshot_button')"
+        :desc="t('settings.show_video_screenshot_button_desc')"
+        v-model="settings.showVideoScreenshotButton"
+      />
+
+      <SettingsItem
+        :title="t('settings.video_screenshot_action')"
+        :desc="t('settings.video_screenshot_action_desc')"
+        right-width="auto"
+      >
+        <Select
+          v-model="settings.videoScreenshotAction"
+          :options="videoScreenshotActionOptions"
+          w="160px"
+        />
+      </SettingsItem>
+
+      <SettingsItem
+        v-if="isScreenshotDownloadEnabled"
+        :title="t('settings.video_screenshot_subfolder')"
+        :desc="t('settings.video_screenshot_subfolder_desc')"
+      >
+        <template #bottom>
+          <Input
+            v-model="screenshotSubfolder"
+            type="text"
+            :placeholder="t('settings.video_screenshot_subfolder_placeholder')"
+            :aria-label="t('settings.video_screenshot_subfolder')"
+            @blur="saveScreenshotSubfolder"
+            @enter="saveScreenshotSubfolder"
+          />
+        </template>
+      </SettingsItem>
+
+      <SettingsSwitch
+        v-if="isScreenshotDownloadEnabled"
+        :title="t('settings.video_screenshot_save_as')"
+        :desc="t('settings.video_screenshot_save_as_desc')"
+        v-model="settings.videoScreenshotSaveAs"
+      />
+
+      <SettingsItem
+        v-if="
+          isScreenshotDownloadEnabled && hasCustomScreenshotSaveConfig && downloadsPermissionStatus
+        "
+        :title="t('settings.video_screenshot_downloads_permission')"
+        :desc="downloadsPermissionDesc"
+        :badge="
+          downloadsPermissionStatus.supported && !downloadsPermissionStatus.granted
+            ? t('settings.video_screenshot_downloads_permission_status_missing')
+            : undefined
+        "
+        right-width="auto"
+      >
+        <Button
+          v-if="downloadsPermissionStatus.supported && !downloadsPermissionStatus.granted"
+          type="primary"
+          size="small"
+          :disabled="requestingDownloadsPermission"
+          @click="handleRequestDownloadsPermission"
+        >
+          {{ t('settings.video_screenshot_downloads_permission_grant_btn') }}
+        </Button>
+        <span
+          v-else-if="downloadsPermissionStatus.granted"
+          class="screenshot-permission-badge is-granted"
+          role="status"
+        >
+          {{ t('settings.video_screenshot_downloads_permission_status_granted') }}
+        </span>
+        <span v-else class="screenshot-permission-badge is-unsupported" role="status">
+          {{ t('settings.video_screenshot_downloads_permission_status_unsupported') }}
+        </span>
+      </SettingsItem>
+
+      <SettingsSwitch
+        :title="t('settings.show_video_pip_button')"
+        :desc="t('settings.show_video_pip_button_desc')"
+        v-model="settings.showVideoPipButton"
+      />
+
+      <SettingsSwitch
+        :title="t('settings.show_fullscreen_online_count')"
+        :desc="t('settings.show_fullscreen_online_count_desc')"
+        v-model="settings.showFullscreenOnlineCount"
+      />
+    </SettingsItemGroup>
   </div>
 </template>
 
 <style lang="scss" scoped>
-.video-setting-tags {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  padding: 0.25rem 0 0.5rem;
+.screenshot-permission-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: var(--bew-space-0-5) var(--bew-space-2);
+  border-radius: var(--bew-badge-radius);
+  font-size: var(--bew-font-size-caption);
+  font-weight: var(--bew-font-weight-semibold);
+  line-height: var(--bew-line-height-caption);
+
+  &.is-granted {
+    color: var(--bew-success-color);
+    background-color: var(--bew-success-color-10);
+  }
+
+  &.is-unsupported {
+    color: var(--bew-text-2);
+    background-color: var(--bew-fill-1);
+  }
 }
 </style>

@@ -54,10 +54,13 @@ const API_USER = {
     _fetch: {
       method: 'get',
       // 只保留 fids 的字面逗号，其他字符和参数仍使用标准 URL 编码。
-      querySerializer: params => [...params].map(([key, value]) => {
-        const encoded = new URLSearchParams({ [key]: value }).toString()
-        return key === 'fids' ? encoded.replace(/%2C/gi, ',') : encoded
-      }).join('&'),
+      querySerializer: (params) =>
+        [...params]
+          .map(([key, value]) => {
+            const encoded = new URLSearchParams({ [key]: value }).toString()
+            return key === 'fids' ? encoded.replace(/%2C/gi, ',') : encoded
+          })
+          .join('&'),
     },
     params: {
       fids: '', // 用户 mid 列表，用逗号分隔；分批数量由调用方控制
@@ -102,6 +105,28 @@ const API_USER = {
   // https://github.com/SocialSisterYi/bilibili-API-collect/blob/master/docs/user/relation.md#查询关注分组列表
   getFollowingGroups: {
     url: 'https://api.bilibili.com/x/relation/tags',
+    _fetch: {
+      method: 'get',
+    },
+    afterHandle: AHS.J_D,
+  },
+  // https://github.com/SocialSisterYi/bilibili-API-collect/blob/master/docs/user/relation.md#查询关注分组明细
+  getFollowingGroupMembers: {
+    url: 'https://api.bilibili.com/x/relation/tag',
+    _fetch: {
+      method: 'get',
+    },
+    params: {
+      mid: '',
+      tagid: '',
+      pn: 1,
+      ps: 50,
+    },
+    afterHandle: AHS.J_D,
+  },
+  // 特别关注分组（tagid=-10）的 UID 列表兜底接口
+  getFollowingSpecial: {
+    url: 'https://api.bilibili.com/x/relation/special',
     _fetch: {
       method: 'get',
     },

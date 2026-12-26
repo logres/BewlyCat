@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { DrawerType, useBewlyApp } from '~/composables/useAppProvider'
 import { useDark } from '~/composables/useDark'
-import { IFRAME_DARK_MODE_CHANGE } from '~/constants/globalEvents'
+import { BEWLY_DRAWER_CLOSE_REQUEST, IFRAME_DARK_MODE_CHANGE } from '~/constants/globalEvents'
 import { settings } from '~/logic'
 import { lockPageScroll, unlockPageScroll } from '~/utils/pageScrollLock'
 
@@ -32,11 +32,16 @@ const isEscPressed = ref<boolean>(false)
 const escPressedTimer = ref<NodeJS.Timeout | null>(null)
 const escHintTimer = ref<NodeJS.Timeout | null>(null)
 const openTimer = ref<NodeJS.Timeout | null>(null)
-const disableEscPress = ref<boolean>(false)
 const showEscHint = ref<boolean>(false)
+let darkModeSyncTimers: ReturnType<typeof setTimeout>[] = []
+
+function clearDarkModeSyncTimers() {
+  darkModeSyncTimers.forEach(clearTimeout)
+  darkModeSyncTimers = []
+}
 
 // 计算属性：只有在显示iframe时才设置src，避免隐藏时提前加载
-const src = computed(() => showIframe.value ? currentUrl.value : undefined)
+const src = computed(() => (showIframe.value ? currentUrl.value : undefined))
 
 function clearRevealIframeTimer() {
   if (revealIframeTimer.value) {
@@ -46,27 +51,30 @@ function clearRevealIframeTimer() {
 }
 
 function scheduleRevealIframe() {
-  if (!showIframe.value || !isIframeLoaded.value)
-    return
+  if (!showIframe.value || !isIframeLoaded.value) return
 
   clearRevealIframeTimer()
-  revealIframeTimer.value = setTimeout(() => {
-    if (showIframe.value && isIframeLoaded.value)
-      isIframeDisplayReady.value = true
-    revealIframeTimer.value = null
-  }, isDark.value ? 360 : 120)
+  revealIframeTimer.value = setTimeout(
+    () => {
+      if (showIframe.value && isIframeLoaded.value) isIframeDisplayReady.value = true
+      revealIframeTimer.value = null
+    },
+    isDark.value ? 360 : 120,
+  )
 }
 
 function syncIframeDarkModeState() {
   if (iframeRef.value?.contentWindow) {
     try {
-      iframeRef.value.contentWindow.postMessage({
-        type: IFRAME_DARK_MODE_CHANGE,
-        isDark: isDark.value,
-        darkModeBaseColor: settings.value.darkModeBaseColor,
-      }, '*')
-    }
-    catch (error) {
+      iframeRef.value.contentWindow.postMessage(
+        {
+          type: IFRAME_DARK_MODE_CHANGE,
+          isDark: isDark.value,
+          darkModeBaseColor: settings.value.darkModeBaseColor,
+        },
+        '*',
+      )
+    } catch (error) {
       console.warn('Failed to send dark mode change message to iframe:', error)
     }
   }
@@ -75,77 +83,49 @@ function syncIframeDarkModeState() {
 function handleIframeLoad() {
   // Ignore hidden or empty-src iframe load events (e.g. initial about:blank).
   const iframeSrc = iframeRef.value?.getAttribute('src')
-  if (!showIframe.value || !iframeSrc || iframeSrc === 'about:blank')
-    return
+  if (!showIframe.value || !iframeSrc || iframeSrc === 'about:blank') return
 
   isIframeLoaded.value = true
+  // 完整导航后 loaded 仍为 true，每次 load 都需要同步新文档的主题。
+  clearDarkModeSyncTimers()
+  syncIframeDarkModeState()
+  darkModeSyncTimers = [120, 320].map((delay) => setTimeout(syncIframeDarkModeState, delay))
+  scheduleRevealIframe()
 }
 
 function handleDrawerCloseRequestMessage(event: MessageEvent) {
   const iframe = iframeRef.value
-  if (!show.value || !iframe?.contentWindow || event.source !== iframe.contentWindow)
-    return
+  if (!show.value || !iframe?.contentWindow || event.source !== iframe.contentWindow) return
 
   const iframeSrc = iframe.getAttribute('src')
-  if (!iframeSrc || iframeSrc === 'about:blank')
-    return
+  if (!iframeSrc || iframeSrc === 'about:blank') return
 
   try {
-    if (event.origin !== new URL(iframeSrc, window.location.href).origin)
-      return
-  }
-  catch {
+    if (event.origin !== new URL(iframeSrc, window.location.href).origin) return
+  } catch {
     return
   }
 
-  if (event.data?.type !== 'BEWLY_DRAWER_CLOSE_REQUEST' || event.data?.source !== 'iframe')
-    return
+  if (event.data?.type !== BEWLY_DRAWER_CLOSE_REQUEST || event.data?.source !== 'iframe') return
 
-  // 根据设置决定是立即关闭还是需要二次确认
-  if (settings.value.closeDrawerWithoutPressingEscAgain) {
-    handleClose()
-  }
-  else if (isEscPressed.value) {
-    handleClose()
-  }
-  else {
-    isEscPressed.value = true
-    if (escPressedTimer.value)
-      clearTimeout(escPressedTimer.value)
-    escPressedTimer.value = setTimeout(() => {
-      isEscPressed.value = false
-    }, 1300)
-  }
+  requestClose()
 }
 
 // 监听黑暗模式变化
-watch(() => isDark.value, () => {
-  syncIframeDarkModeState()
-})
+watch(
+  () => isDark.value,
+  () => {
+    syncIframeDarkModeState()
+  },
+)
 
 // 监听深色模式基准颜色变化
-watch(() => settings.value.darkModeBaseColor, () => {
-  syncIframeDarkModeState()
-})
-
-// 监听iframe加载状态，加载完成后发送初始的黑暗模式状态
-watch(() => isIframeLoaded.value, (newValue) => {
-  if (!newValue)
-    return
-
-  // 发送多次深色模式同步消息，减少 iframe 页面初始亮色闪烁
-  syncIframeDarkModeState()
-  setTimeout(syncIframeDarkModeState, 120)
-  setTimeout(syncIframeDarkModeState, 320)
-  scheduleRevealIframe()
-})
-
-watch(() => showIframe.value, (newValue) => {
-  if (newValue)
-    scheduleRevealIframe()
-})
-
-const beforeUrl = ref<string>('')
+watch(
+  () => settings.value.darkModeBaseColor,
+  () => {
+    syncIframeDarkModeState()
+  },
+)
 
 function handleOpen() {
   show.value = true
@@ -158,13 +138,9 @@ function handleOpen() {
     isPageScrollLocked.value = true
   }
 
-  if (beforeUrl.value !== props.url) {
-    currentUrl.value = props.url
-    beforeUrl.value = props.url
-  }
+  if (currentUrl.value !== props.url) currentUrl.value = props.url
   // 延迟加载iframe，确保抽屉动画完成后再开始加载内容
-  if (openTimer.value)
-    clearTimeout(openTimer.value)
+  if (openTimer.value) clearTimeout(openTimer.value)
   openTimer.value = setTimeout(() => {
     openTimer.value = null
     showIframe.value = true
@@ -175,7 +151,7 @@ function handleOpen() {
   }, 350) // 等待抽屉滑入动画完成(300ms)后再显示iframe，避免动画冲突
 }
 
-async function handleClose() {
+function handleClose() {
   if (delayCloseTimer.value) {
     clearTimeout(delayCloseTimer.value)
   }
@@ -194,6 +170,21 @@ async function handleClose() {
   delayCloseTimer.value = setTimeout(() => {
     emit('close')
   }, 300)
+}
+
+// 统一的关闭请求入口：ESC 与 iframe 内请求共用。
+// 未开启“直接关闭”时，首次请求只进入待确认态，1.3s 内再次请求才真正关闭。
+// handleClose 内部会清理 escPressedTimer，故进入关闭分支时无需手动清理。
+function requestClose() {
+  if (settings.value.closeDrawerWithoutPressingEscAgain || isEscPressed.value) {
+    handleClose()
+    return
+  }
+  isEscPressed.value = true
+  if (escPressedTimer.value) clearTimeout(escPressedTimer.value)
+  escPressedTimer.value = setTimeout(() => {
+    isEscPressed.value = false
+  }, 1300)
 }
 
 async function releaseIframeResources() {
@@ -221,8 +212,7 @@ function handleOpenInNewTab() {
   if (iframeRef.value) {
     try {
       window.open(iframeRef.value.contentWindow?.location.href.replace(/\/$/, ''), '_blank')
-    }
-    catch {
+    } catch {
       window.open('https://message.bilibili.com/', '_blank')
     }
     handleClose()
@@ -233,52 +223,34 @@ function handleOpenInNewTab() {
  * Listen to Escape key using native event listener
  */
 function handleKeydown(e: KeyboardEvent) {
-  if (e.key !== 'Escape' && e.code !== 'Escape')
-    return
-  if (e.repeat || e.isComposing)
-    return
+  if (e.key !== 'Escape' && e.code !== 'Escape') return
+  if (e.repeat || e.isComposing) return
 
   // Only handle when this drawer is the active drawer
-  if (activeDrawer.value !== DrawerType.NotificationsDrawer)
-    return
+  if (activeDrawer.value !== DrawerType.NotificationsDrawer) return
 
-  const hadEscapePriorityState = disableEscPress.value
-    || !!(document.fullscreenElement
-      || (document as Document & { webkitFullscreenElement?: Element | null }).webkitFullscreenElement)
+  const hadEscapePriorityState = !!(
+    document.fullscreenElement ||
+    (document as Document & { webkitFullscreenElement?: Element | null }).webkitFullscreenElement
+  )
 
   window.setTimeout(() => {
-    if (hadEscapePriorityState
-      || disableEscPress.value
-      || e.defaultPrevented
-      || e.cancelBubble
-      || activeDrawer.value !== DrawerType.NotificationsDrawer) {
+    if (
+      hadEscapePriorityState ||
+      e.defaultPrevented ||
+      e.cancelBubble ||
+      activeDrawer.value !== DrawerType.NotificationsDrawer
+    ) {
       return
     }
 
-    if (settings.value.closeDrawerWithoutPressingEscAgain) {
-      if (escPressedTimer.value)
-        clearTimeout(escPressedTimer.value)
-      handleClose()
-      return
-    }
-    if (isEscPressed.value) {
-      handleClose()
-    }
-    else {
-      isEscPressed.value = true
-      if (escPressedTimer.value)
-        clearTimeout(escPressedTimer.value)
-      escPressedTimer.value = setTimeout(() => {
-        isEscPressed.value = false
-      }, 1300)
-    }
+    requestClose()
   }, 0)
 }
 
 function showEscHintTemporarily() {
   showEscHint.value = true
-  if (escHintTimer.value)
-    clearTimeout(escHintTimer.value)
+  if (escHintTimer.value) clearTimeout(escHintTimer.value)
   escHintTimer.value = setTimeout(() => {
     showEscHint.value = false
     escHintTimer.value = null
@@ -286,18 +258,15 @@ function showEscHintTemporarily() {
 }
 
 function handleIframeFocusin(e: FocusEvent) {
-  if (show.value && iframeRef.value && e.target === iframeRef.value)
-    showEscHintTemporarily()
+  if (show.value && iframeRef.value && e.target === iframeRef.value) showEscHintTemporarily()
 }
 
 function handleDocumentClick(e: MouseEvent) {
-  if (show.value && iframeRef.value?.contains(e.target as Node))
-    showEscHintTemporarily()
+  if (show.value && iframeRef.value?.contains(e.target as Node)) showEscHintTemporarily()
 }
 
 function handleDrawerMousedown(e: MouseEvent) {
-  if (!show.value || !drawerRef.value || !iframeRef.value)
-    return
+  if (!show.value || !drawerRef.value || !iframeRef.value) return
 
   const isClickInDrawer = drawerRef.value.contains(e.target as Node)
   const isClickInIframe = iframeRef.value.contains(e.target as Node)
@@ -313,8 +282,7 @@ let globalListenersRegistered = false
 let drawerActive = false
 
 function registerGlobalListeners() {
-  if (globalListenersRegistered)
-    return
+  if (globalListenersRegistered) return
   globalListenersRegistered = true
   window.addEventListener('keydown', handleKeydown, true) // use capture phase
   window.addEventListener('message', handleDrawerCloseRequestMessage)
@@ -324,8 +292,7 @@ function registerGlobalListeners() {
 }
 
 function removeGlobalListeners() {
-  if (!globalListenersRegistered)
-    return
+  if (!globalListenersRegistered) return
   globalListenersRegistered = false
   window.removeEventListener('keydown', handleKeydown, true)
   window.removeEventListener('message', handleDrawerCloseRequestMessage)
@@ -335,6 +302,7 @@ function removeGlobalListeners() {
 }
 
 function clearLifecycleTimers() {
+  clearDarkModeSyncTimers()
   clearRevealIframeTimer()
   if (openTimer.value) {
     clearTimeout(openTimer.value)
@@ -357,8 +325,7 @@ onMounted(() => {
 })
 
 onActivated(() => {
-  if (drawerActive)
-    return
+  if (drawerActive) return
   drawerActive = true
   registerGlobalListeners()
   handleOpen()
@@ -368,6 +335,10 @@ onBeforeUnmount(() => {
   drawerActive = false
   removeGlobalListeners()
   clearLifecycleTimers()
+  if (delayCloseTimer.value) {
+    clearTimeout(delayCloseTimer.value)
+    delayCloseTimer.value = null
+  }
   if (isPageScrollLocked.value) {
     unlockPageScroll()
     isPageScrollLocked.value = false
@@ -397,14 +368,20 @@ function handleFocusDrawer(e?: Event) {
   <Teleport :to="mainAppRef">
     <div
       :style="{ pointerEvents: show ? 'auto' : 'none' }"
-      pos="fixed top-0 left-0" of-hidden w-full h-full
+      pos="fixed top-0 left-0"
+      of-hidden
+      w-full
+      h-full
       z-999999
     >
       <!-- Mask -->
       <Transition name="fade">
         <div
           v-if="show"
-          pos="absolute bottom-0 left-0" w-full h-full bg="black opacity-60"
+          pos="absolute bottom-0 left-0"
+          w-full
+          h-full
+          bg="black opacity-60"
           @click="handleClose"
           @mousedown="handleFocusDrawer"
         />
@@ -415,16 +392,25 @@ function handleFocusDrawer(e?: Event) {
           v-show="show"
           ref="drawerRef"
           tabindex="0"
-          pos="absolute top-0 right-0" of-hidden bg="$bew-bg"
-          w="xl:70vw lg:80vw md:100vw 100vw" max-w-1400px h-full
+          pos="absolute top-0 right-0"
+          of-hidden
+          bg="$bew-bg"
+          w="xl:70vw lg:80vw md:100vw 100vw"
+          max-w-1400px
+          h-full
           outline-none
           @keydown="handleKeydown"
           @mousedown.self="handleFocusDrawer"
         >
           <div
-            pos="fixed top-0 right-0" z-10 flex="~ items-center justify-between gap-2"
-            w-inherit max-w-inherit h="$bew-top-bar-height"
-            m-auto px-4
+            pos="fixed top-0 right-0"
+            z-10
+            flex="~ items-center justify-between gap-2"
+            w-inherit
+            max-w-inherit
+            h="$bew-top-bar-height"
+            m-auto
+            px-4
             pointer-events-none
             bg="$bew-bg"
             @mousedown="handleFocusDrawer"
@@ -436,13 +422,19 @@ function handleFocusDrawer(e?: Event) {
               <!-- ESC Hint -->
               <Transition name="fade">
                 <div
-                  v-if="showEscHint"
+                  v-if="showEscHint && settings.showDrawerEscHint"
                   pointer-events-auto
-                  bg="$bew-theme-color" text="white sm" px-3 py-2 rounded="$bew-interactive-radius"
+                  bg="$bew-theme-color"
+                  text="white sm"
+                  px-3
+                  py-2
+                  rounded="$bew-interactive-radius"
                   flex="~ items-center gap-2"
                 >
                   <i i-mingcute:information-line />
-                  <span>{{ $t('iframe_drawer.esc_hint', '点击抽屉外部区域，然后按 ESC 关闭') }}</span>
+                  <span>{{
+                    $t('iframe_drawer.esc_hint', '点击抽屉外部区域，然后按 ESC 关闭')
+                  }}</span>
                 </div>
               </Transition>
 
@@ -456,7 +448,7 @@ function handleFocusDrawer(e?: Event) {
                 @click="handleOpenInNewTab"
               >
                 <template #left>
-                  <i i-mingcute:external-link-line />
+                  <i class="bew-control-icon i-tabler-external-link" aria-hidden="true" />
                 </template>
                 {{ $t('iframe_drawer.open_in_new_tab') }}
               </Button>
@@ -471,28 +463,37 @@ function handleFocusDrawer(e?: Event) {
                 @click="handleClose"
               >
                 <template #left>
-                  <i i-mingcute:close-line />
+                  <i class="bew-control-icon i-tabler-x" aria-hidden="true" />
                 </template>
                 {{ $t('iframe_drawer.close') }}
                 <kbd
-                  ml-1 px-2 py-0.5 rounded="$bew-radius-sm" text-xs
-                  bg="$bew-fill-2" text="$bew-text-2"
-                >Esc</kbd>
+                  v-if="settings.showDrawerEscHint"
+                  ml-1
+                  px-2
+                  py-0.5
+                  rounded="$bew-radius-sm"
+                  text-xs
+                  bg="$bew-fill-2"
+                  text="$bew-text-2"
+                  >Esc</kbd
+                >
               </Button>
-              <Button
-                v-else
-                type="error"
-                shadow="!$bew-shadow-1"
-                @click="handleClose"
-              >
+              <Button v-else type="error" shadow="!$bew-shadow-1" @click="handleClose">
                 <template #left>
-                  <i i-mingcute:close-line />
+                  <i class="bew-control-icon i-tabler-x" aria-hidden="true" />
                 </template>
                 {{ $t('iframe_drawer.press_esc_again_to_close') }}
                 <kbd
-                  ml-1 px-2 py-0.5 rounded="$bew-radius-sm" text-xs
-                  bg="red-700" text="white"
-                >Esc</kbd>
+                  v-if="settings.showDrawerEscHint"
+                  ml-1
+                  px-2
+                  py-0.5
+                  rounded="$bew-radius-sm"
+                  text-xs
+                  bg="red-700"
+                  text="white"
+                  >Esc</kbd
+                >
               </Button>
             </div>
           </div>
@@ -503,36 +504,39 @@ function handleFocusDrawer(e?: Event) {
               class="notifications-drawer__loading-layer"
               pos="absolute top-0 right-0"
               z-20
-              w-full h-full
+              w-full
+              h-full
               bg="$bew-bg"
             >
               <Loading />
             </div>
           </Transition>
 
-          <Transition name="fade">
-            <!-- Iframe -->
-            <iframe
-              v-show="showIframe"
-              ref="iframeRef"
-              :src="src"
-              frameborder="0"
-              pointer-events-auto
-              pos="relative right-0"
-              sandbox="allow-same-origin allow-scripts allow-popups allow-forms"
-              w-inherit
-              max-w-inherit
-              :style="{
-                height: 'calc(100%)',
-                opacity: isIframeDisplayReady ? 1 : 0,
-                visibility: isIframeDisplayReady ? 'visible' : 'hidden',
-                pointerEvents: isIframeDisplayReady ? 'auto' : 'none',
-                transition: 'opacity 0.2s ease',
-                backgroundColor: 'var(--bew-bg)',
-              }"
-              @load="handleIframeLoad"
-            />
-          </Transition>
+          <!--
+            Iframe 的显隐只由 isIframeDisplayReady 驱动（含延迟揭幕），
+            不要再套外层 Transition：那会与内联的 opacity/transition 争夺同一属性。
+          -->
+          <iframe
+            v-show="showIframe"
+            ref="iframeRef"
+            :src="src"
+            frameborder="0"
+            pointer-events-auto
+            pos="relative right-0"
+            sandbox="allow-same-origin allow-scripts allow-popups allow-popups-to-escape-sandbox allow-forms"
+            w-inherit
+            max-w-inherit
+            :style="{
+              height: 'calc(100%)',
+              opacity: isIframeDisplayReady ? 1 : 0,
+              visibility: isIframeDisplayReady ? 'visible' : 'hidden',
+              pointerEvents: isIframeDisplayReady ? 'auto' : 'none',
+              transition:
+                'opacity var(--bew-duration-normal, 200ms) var(--bew-ease-standard, ease)',
+              backgroundColor: 'var(--bew-bg)',
+            }"
+            @load="handleIframeLoad"
+          />
         </div>
       </Transition>
     </div>
@@ -542,7 +546,7 @@ function handleFocusDrawer(e?: Event) {
 <style lang="scss" scoped>
 .drawer-enter-active,
 .drawer-leave-active {
-  transition: transform 0.3s;
+  transition: transform var(--bew-duration-moderate, 300ms) var(--bew-ease-standard, ease);
 }
 
 .drawer-enter-from,
@@ -550,17 +554,15 @@ function handleFocusDrawer(e?: Event) {
   transform: translateX(100%);
 }
 
-/* 修改全局样式，避免重复设置 */
-:global(.photo-imager-container) {
-  /* 不再设置 top 和 height，避免与 iframe 样式冲突 */
-  position: fixed !important;
-  height: calc(100% - var(--bew-top-bar-height)) !important;
-  margin-top: var(--bew-top-bar-height) !important;
-}
-
-:global(.photo-imager-container .control-buttons) {
-  top: 20px !important; /* 增加顶部距离，避免与抽屉顶部按钮重叠 */
-  right: 20px !important;
+// 降级偏好：去掉滑入滑出位移，抽屉即时显隐（遮罩的淡入淡出仍保留）
+@media (prefers-reduced-motion: reduce) {
+  .drawer-enter-active,
+  .drawer-leave-active,
+  .drawer-enter-from,
+  .drawer-leave-to {
+    transition: none;
+    transform: none;
+  }
 }
 
 .notifications-drawer__loading-layer {

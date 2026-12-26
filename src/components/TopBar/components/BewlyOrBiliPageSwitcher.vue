@@ -1,13 +1,17 @@
 <script lang="ts" setup>
-import LiquidSegmentIndicator from '~/components/LiquidSegmentIndicator.vue'
+import SegmentIndicator from '~/components/SegmentIndicator.vue'
 import { useBewlyApp } from '~/composables/useAppProvider'
 import { useLayoutEditMode } from '~/composables/useLayoutEditMode'
-import { IFRAME_PAGE_SWITCH_BEWLY, IFRAME_PAGE_SWITCH_BILI, IFRAME_TOP_BAR_CHANGE } from '~/constants/globalEvents'
+import {
+  IFRAME_PAGE_SWITCH_BEWLY,
+  IFRAME_PAGE_SWITCH_BILI,
+  IFRAME_TOP_BAR_CHANGE,
+} from '~/constants/globalEvents'
 import { AppPage } from '~/enums/appEnums'
 import { settings } from '~/logic'
 import { useMainStore } from '~/stores/mainStore'
-import { useSettingsStore } from '~/stores/settingsStore'
-import { isHomePage, isInIframe, isWatchLaterListPage } from '~/utils/main'
+import { getNativeBiliAppPage } from '~/utils/bilibiliNativePages'
+import { isHomePage, isInIframe } from '~/utils/main'
 import { buildNativeSearchUrl } from '~/utils/searchNavigation'
 
 import TopBarItemEditor from './TopBarItemEditor.vue'
@@ -16,50 +20,22 @@ const props = defineProps<{
   forceWhiteIcon: boolean
 }>()
 
-const { activatedPage } = useBewlyApp()
+const { activatedPage, isCurrentPageUsingOriginalBiliPage, clearPageViewOverride } = useBewlyApp()
 const { isLayoutEditing } = useLayoutEditMode()
 const { getDockItemByPage } = useMainStore()
-const { getDockItemConfigByPage } = useSettingsStore()
 
-function getOriginalBiliAppPage(url: string): AppPage | undefined {
-  const urlObj = new URL(url)
-  const { hostname, pathname } = urlObj
-
-  if (hostname === 'search.bilibili.com')
-    return AppPage.Search
-  if (hostname === 't.bilibili.com')
-    return AppPage.Moments
-  if (hostname === 'space.bilibili.com' && /^\/\d+\/favlist\/?$/.test(pathname))
-    return AppPage.Favorites
-  if (hostname !== 'www.bilibili.com' && hostname !== 'bilibili.com')
-    return undefined
-
-  if (/^\/(?:anime|guochuang)(?:\/|$)/.test(pathname))
-    return AppPage.Anime
-  if (/^\/(?:account\/)?history(?:\/|$)/.test(pathname))
-    return AppPage.History
-  if (pathname.startsWith('/opus/'))
-    return AppPage.Moments
-  if (isWatchLaterListPage(url))
-    return AppPage.WatchLater
-
-  return undefined
-}
-
-const originalBiliAppPage = getOriginalBiliAppPage(window.location.href)
+const originalBiliAppPage = getNativeBiliAppPage(window.location.href)
 
 function getSearchKeyword(url: string): string {
   try {
     return new URL(url).searchParams.get('keyword')?.trim() || ''
-  }
-  catch {
+  } catch {
     return ''
   }
 }
 
 const isPluginSearchResultsPage = computed(() => {
-  return isHomePage()
-    && activatedPage.value === AppPage.SearchResults
+  return isHomePage() && activatedPage.value === AppPage.SearchResults
 })
 
 const options = readonly([
@@ -76,12 +52,15 @@ const options = readonly([
 ])
 
 const showBewlyOrBiliPageSwitcher = computed(() => {
-  if (settings.value.useOriginalBilibiliHomepage || isInIframe())
-    return false
+  if (settings.value.useOriginalBilibiliHomepage || isInIframe()) return false
 
   if (isHomePage()) {
-    return settings.value.showBewlyOrBiliPageSwitcher
-      && Boolean(getDockItemByPage(isPluginSearchResultsPage.value ? AppPage.Search : activatedPage.value))
+    return (
+      settings.value.showBewlyOrBiliPageSwitcher &&
+      Boolean(
+        getDockItemByPage(isPluginSearchResultsPage.value ? AppPage.Search : activatedPage.value),
+      )
+    )
   }
 
   return settings.value.showBewlyOrBiliPageSwitcherOnMorePages && originalBiliAppPage !== undefined
@@ -90,28 +69,25 @@ const showBewlyOrBiliPageSwitcher = computed(() => {
 const showSwitcherInLayoutEditor = computed(() => showBewlyOrBiliPageSwitcher.value)
 
 const isOriginalBiliPageActive = computed(() => {
-  if (originalBiliAppPage !== undefined && !isHomePage())
-    return true
-  return getDockItemConfigByPage(activatedPage.value)?.useOriginalBiliPage ?? false
+  if (originalBiliAppPage !== undefined && !isHomePage()) return true
+  return isCurrentPageUsingOriginalBiliPage.value
 })
 
-const liquidIndicatorRef = ref<InstanceType<typeof LiquidSegmentIndicator> | null>(null)
+const segmentIndicatorRef = ref<InstanceType<typeof SegmentIndicator> | null>(null)
 
 watch(showSwitcherInLayoutEditor, (visible) => {
-  if (visible)
-    void liquidIndicatorRef.value?.updateIndicator(true)
+  if (visible) void segmentIndicatorRef.value?.updateIndicator(true)
 })
 
 function switchPage(nextUseOriginalBiliPage: boolean) {
-  if (isLayoutEditing.value)
-    return
+  if (isLayoutEditing.value) return
 
-  if (nextUseOriginalBiliPage === isOriginalBiliPageActive.value)
-    return
+  if (nextUseOriginalBiliPage === isOriginalBiliPageActive.value) return
 
-  const page = originalBiliAppPage
-    ?? (isPluginSearchResultsPage.value ? AppPage.Search : activatedPage.value)
-  let dockItem = settings.value.dockItemsConfig.find(dockItem => dockItem.page === page)
+  const page =
+    originalBiliAppPage ?? (isPluginSearchResultsPage.value ? AppPage.Search : activatedPage.value)
+
+  let dockItem = settings.value.dockItemsConfig.find((dockItem) => dockItem.page === page)
   if (!dockItem) {
     const defaultDockItem = getDockItemByPage(page)
     if (defaultDockItem) {
@@ -127,6 +103,7 @@ function switchPage(nextUseOriginalBiliPage: boolean) {
   if (dockItem) {
     dockItem.useOriginalBiliPage = nextUseOriginalBiliPage
   }
+  clearPageViewOverride()
 
   // SearchResults is a virtual BewlyCat page and has no iframe-backed dock
   // item. Navigate directly to the native search page while forwarding only
@@ -142,21 +119,23 @@ function switchPage(nextUseOriginalBiliPage: boolean) {
   }
 
   // iframe 位于 Shadow DOM 内，切回 Bewly 页面时同步通知尚未卸载的 iframe
-  const iframe = document.getElementById('bewly')
-    ?.shadowRoot
-    ?.querySelector<HTMLIFrameElement>('iframe[src*="bilibili.com"]')
+  const iframe = document
+    .getElementById('bewly')
+    ?.shadowRoot?.querySelector<HTMLIFrameElement>('iframe[src*="bilibili.com"]')
   if (iframe && iframe.contentWindow) {
-    if (nextUseOriginalBiliPage)
-      iframe.contentWindow.postMessage(IFRAME_PAGE_SWITCH_BILI, '*')
-    else
-      iframe.contentWindow.postMessage(IFRAME_PAGE_SWITCH_BEWLY, '*')
+    if (nextUseOriginalBiliPage) iframe.contentWindow.postMessage(IFRAME_PAGE_SWITCH_BILI, '*')
+    else iframe.contentWindow.postMessage(IFRAME_PAGE_SWITCH_BEWLY, '*')
 
     // 同步当前顶栏偏好，避免 iframe 卸载前短暂恢复原版顶栏
-    iframe.contentWindow.postMessage({
-      type: IFRAME_TOP_BAR_CHANGE,
-      useOriginalBilibiliTopBar: settings.value.useOriginalBilibiliTopBar,
-      enableTopBar: settings.value.enableTopBar,
-    }, '*')
+    iframe.contentWindow.postMessage(
+      {
+        type: IFRAME_TOP_BAR_CHANGE,
+        useOriginalBilibiliTopBar: settings.value.useOriginalBilibiliTopBar,
+        enableTopBar: settings.value.enableTopBar,
+        enableTopBarModule: settings.value.enableTopBarModule,
+      },
+      '*',
+    )
   }
 }
 </script>
@@ -177,23 +156,24 @@ function switchPage(nextUseOriginalBiliPage: boolean) {
         :class="{
           'bewly-bili-switcher--white': props.forceWhiteIcon,
           'bew-segment-control--solid': !settings.enableFrostedGlass,
-          'bew-segment-control--static': !settings.enableLiquidSegmentIndicator,
         }"
         role="group"
         aria-label="Homepage mode"
       >
-        <LiquidSegmentIndicator
-          v-if="settings.enableLiquidSegmentIndicator"
-          ref="liquidIndicatorRef"
+        <SegmentIndicator
+          ref="segmentIndicatorRef"
           :active-key="isOriginalBiliPageActive"
           :white="props.forceWhiteIcon && settings.enableFrostedGlass"
         />
 
         <button
-          v-for="option in options" :key="option.name"
+          v-for="option in options"
+          :key="option.name"
           class="bewly-bili-switcher-button bew-segment-control__item"
           data-segment-item
-          :data-active="option.useOriginalBiliPage === isOriginalBiliPageActive ? 'true' : undefined"
+          :data-active="
+            option.useOriginalBiliPage === isOriginalBiliPageActive ? 'true' : undefined
+          "
           :class="{
             active: option.useOriginalBiliPage === isOriginalBiliPageActive,
           }"
@@ -233,15 +213,6 @@ function switchPage(nextUseOriginalBiliPage: boolean) {
     --bew-segment-item-hover-current-bg: var(--bew-segment-item-hover-bg-white);
     --bew-segment-item-focus-color: white;
     --bew-segment-item-focus-bg: var(--bew-segment-item-hover-bg-white);
-    --bew-segment-item-current-color: white;
-  }
-
-  // 无液态指示器时，静态选中态也要沿用白色主题底色。
-  // 关闭磨砂玻璃时 surface 是不透明浅底，白色变体会让选中项彻底消失，
-  // 因此与上面的白色文字规则一样排除 solid。
-  &--white.bew-segment-control--static:not(.bew-segment-control--solid) {
-    --bew-segment-item-active-bg: var(--bew-segment-item-active-bg-white);
-    --bew-segment-item-active-shadow: var(--bew-segment-item-active-shadow-white);
     --bew-segment-item-current-color: white;
   }
 }

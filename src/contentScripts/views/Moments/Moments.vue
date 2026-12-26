@@ -1,87 +1,157 @@
 <script setup lang="ts">
+import { useResizeObserver } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
 import { useToast } from 'vue-toastification'
 
 import Button from '~/components/Button.vue'
 import Dialog from '~/components/Dialog.vue'
-import LiquidSegmentIndicator from '~/components/LiquidSegmentIndicator.vue'
-import { isMomentLotteryUrl } from '~/components/MomentCard/lottery'
+import { mapMoment as mapMomentItem } from '~/components/MomentCard/mapMoment'
 import MomentCard from '~/components/MomentCard/MomentCard.vue'
 import MomentLotteryDialog from '~/components/MomentCard/MomentLotteryDialog.vue'
-import type { DisplayForwardVideo, DisplayMoment, DisplayRichTextSegment, WatchLaterTarget } from '~/components/MomentCard/types'
+import type { DisplayForwardVideo, DisplayMoment } from '~/components/MomentCard/types'
 import type { MomentLinkKind } from '~/components/MomentCard/utils'
 import {
   classifyMomentLink,
   computeMomentImageGridHeight,
   computeMultiImageGalleryHeight,
-  formatCount,
   getCardPreviewText,
-  getWatchLaterStateKey,
+  getMomentVideoUrl,
+  getSafeImageRatio,
+  httpsUrl,
   isCompactPlainTextMoment,
   isUsableImageRatio,
   LANDSCAPE_SINGLE_IMAGE_MAX_WIDTH,
   shouldUseMomentImageGallery,
   shouldUseMomentImageGrid,
 } from '~/components/MomentCard/utils'
+import type { QuickSettingsMenuItem } from '~/components/QuickSettingsMenu.vue'
+import QuickSettingsMenu from '~/components/QuickSettingsMenu.vue'
+import SegmentIndicator from '~/components/SegmentIndicator.vue'
 import { useBewlyApp } from '~/composables/useAppProvider'
 import { useLayoutEditMode } from '~/composables/useLayoutEditMode'
-import type { StorageEventFilter } from '~/composables/useStorageLocal'
-import { useStorageLocal } from '~/composables/useStorageLocal'
-import { DRAWER_VIDEO_ENTER_PAGE_FULL, DRAWER_VIDEO_EXIT_PAGE_FULL, MOMENTS_VIDEO_DIALOG_IFRAME_NAME } from '~/constants/globalEvents'
+import { useUserRelationScope } from '~/composables/useUserRelationScope'
+import {
+  BEWLY_DRAWER_CLOSE_REQUEST,
+  DRAWER_VIDEO_ENTER_PAGE_FULL,
+  DRAWER_VIDEO_EXIT_PAGE_FULL,
+  OVERLAY_SCROLL_BAR_REBASE,
+  VIDEO_DIALOG_IFRAME_NAME,
+} from '~/constants/globalEvents'
+import { getVideoPreviewDelay } from '~/constants/videoPreview'
+import { settingsOverlayVisible } from '~/contentScripts/features/settingsOverlay'
 import { settings } from '~/logic'
-import { momentsPinnedUsers, momentsWantedUsers } from '~/logic/storage'
+import { parseDedeUserID } from '~/logic/loginStatus'
+import type { MomentsGridColumns } from '~/logic/storage'
+import { MAX_MOMENTS_PINNED_GROUPS, momentsPinnedGroups, momentsPinnedUsers } from '~/logic/storage'
 import { recordUploaderLatestVideoTimes } from '~/logic/uploaderLatestVideoTimes'
-import { ensureWatchLaterState, getWatchLaterAid, isInWatchLater, markWatchLater } from '~/logic/watchLaterState'
+import { ensureWatchLaterState } from '~/logic/watchLaterState'
 import type { DataItem, MomentResult } from '~/models/moment/moment'
 import { useTopBarStore } from '~/stores/topBarStore'
+import { useUserRelationStore } from '~/stores/userRelationStore'
 import api from '~/utils/api'
-import { numFormatter } from '~/utils/dataFormatter'
-import { getCSRF } from '~/utils/main'
+import { subscribeDocumentScroll } from '~/utils/documentScroll'
+import type { FollowingGroupsResult } from '~/utils/followingGroups'
+import { getCSRF, isProgrammaticScrollActive, scrollToTop } from '~/utils/main'
 import { MasonryColumnMetrics } from '~/utils/masonryColumnMetrics'
-import { resolvePgcEpisodeVideoIds } from '~/utils/pgcEpisode'
-import { resolveMomentsDialogPlayerModeOverride } from '~/utils/player'
+import emitter from '~/utils/mitt'
+import { resolveMomentAuthor } from '~/utils/momentAuthor'
+import { parseMomentKeywords } from '~/utils/momentKeywords'
+import { normalizeMomentsBlockedUsers } from '~/utils/momentsBlockedUsers'
+import {
+  fetchNewerMoments,
+  getLastSeenStartOffset,
+  isNewerDynamicId,
+  resolveUnreadMomentIdsForAccount,
+} from '~/utils/momentsLastSeen'
+import type { MomentsWidget } from '~/utils/momentsLayout'
+import {
+  calculateMomentsGrid,
+  defaultCardWidths,
+  MOMENTS_LAYOUT_GAP,
+  resolveMomentsContainers,
+} from '~/utils/momentsLayout'
+import { createMomentsScrollIntent } from '~/utils/momentsScroll'
+import { resolveVideoDialogPlayerModeOverride } from '~/utils/player'
+import {
+  collectPreviewDurlUrls,
+  fetchVideoPreviewUrls,
+  loadVideoWithFallback,
+} from '~/utils/previewVideoSource'
+import { loadFlvjs } from '~/utils/streamPlayers'
 import { openLinkInBackground } from '~/utils/tabs'
+import {
+  DIALOG_SAFE_HEIGHT,
+  DIALOG_SAFE_WIDTH,
+  DIALOG_VIEWPORT_GUTTER,
+  disposeDialogIframe,
+  PLAYER_DIALOG_MAX_WIDTH,
+  prepareDialogIframeDocument,
+  readIframePlayerImmersive,
+  VIDEO_DIALOG_MIN_VIEWPORT_WIDTH,
+  watchIframePlayerImmersive,
+} from '~/utils/videoDialog'
 import { recordVideoVisit } from '~/utils/videoVisitHistory'
 
-import MomentsHotSearch from './MomentsHotSearch.vue'
+import MomentsFilterEntry from './MomentsFilterEntry.vue'
+import type {
+  MomentsGroupAggregateState,
+  MomentsGroupAggregateStrategy,
+  MomentsGroupMemberCursor,
+} from './momentsGroupAggregate'
+import {
+  compareMomentCandidatesDesc,
+  createMomentsGroupAggregateState,
+  createMomentsGroupMemberCursor,
+  extractNonPinnedTailTs,
+  momentBelongsToGroup,
+  MOMENTS_LARGE_GROUP_MAX_EMPTY_RAW_ITEMS,
+  MOMENTS_LARGE_GROUP_MAX_PAGES_PER_LOAD,
+  MOMENTS_LARGE_GROUP_TARGET_ITEMS_PER_LOAD,
+  MOMENTS_SMALL_GROUP_BATCH_SIZE,
+  MOMENTS_SMALL_GROUP_MAX_EMPTY_PAGES_PER_MEMBER,
+  MOMENTS_SMALL_GROUP_MAX_PAGES_PER_MEMBER_PER_LOAD,
+  MOMENTS_SMALL_GROUP_MEMBER_THRESHOLD,
+  MOMENTS_SMALL_GROUP_MIN_AUTO_LOAD_MORE_ITEMS,
+  MOMENTS_SMALL_GROUP_REQUEST_CONCURRENCY,
+  runWithConcurrency,
+  shouldRefillMomentsGroupCursor,
+} from './momentsGroupAggregate'
+import type {
+  MomentsPortalUpItem,
+  MomentsPortalUser,
+  MomentsSidebarLiveUser,
+} from './momentsWidgets'
+import { isNavigationWidget } from './momentsWidgets'
+import MomentsWidgets from './MomentsWidgets.vue'
 
 const loadingGifUrl = browser.runtime.getURL('/assets/loading.gif')
 const { isLayoutEditing } = useLayoutEditMode()
 
-interface MomentsPortalUser {
-  mid: string
-  name: string
-  face: string
-  following: string
-  follower: string
-  dyns: string
-  vip?: {
-    status?: number
-    nickname_color?: string
-    label?: {
-      text?: string
-    }
-  }
-  level_info?: {
-    current_level?: number
-  }
-}
-
 interface MomentsPortalLiveUser {
-  mid: string
-  room_id: string
-  jump_url: string
-  face: string
-  uname: string
-  title: string
+  mid?: string | number
+  room_id?: string | number
+  jump_url?: string
+  face?: string
+  uname?: string
+  title?: string
 }
 
-interface MomentsPortalUpItem {
-  face: string
-  has_update: boolean
-  is_reserve_recall?: boolean
-  mid: string
-  uname: string
+interface MomentsTopBarLiveUser {
+  roomid?: number | string
+  uid?: number | string
+  link?: string
+  face?: string
+  uname?: string
+  title?: string
+}
+
+interface MomentsSidebarLiveResult {
+  code: number
+  data?: {
+    results?: number | string
+    pagesize?: number | string
+    list?: MomentsTopBarLiveUser[] | null
+  }
 }
 
 interface MomentsPortalUpListItem {
@@ -102,8 +172,8 @@ interface MomentsPortalResult {
   data?: {
     my_info?: MomentsPortalUser
     live_users?: {
-      count?: number
-      items?: MomentsPortalLiveUser[]
+      count?: number | string
+      items?: MomentsPortalLiveUser[] | null
     }
     /** 真实接口为 { has_more, items }；兼容历史数组形态 */
     up_list?: MomentsPortalUpList | MomentsPortalUpListItem[]
@@ -111,93 +181,72 @@ interface MomentsPortalResult {
 }
 
 /** 动态流 features：补齐 opus 图文与充电列表字段 */
-const MOMENT_FEED_FEATURES = 'itemOpusStyle,listOnlyfans,opusBigCover,onlyfansVote,decorationCard,onlyfansAssetsV2,forwardListHidden,ugcDelete,onlyfansQaCard'
+const MOMENT_FEED_FEATURES =
+  'itemOpusStyle,listOnlyfans,opusBigCover,onlyfansVote,decorationCard,onlyfansAssetsV2,forwardListHidden,ugcDelete,onlyfansQaCard'
+const SIDEBAR_LIVE_PAGE_SIZE = 10
 const toast = useToast()
 const { t } = useI18n()
 const topBarStore = useTopBarStore()
 
-const moments = ref<DisplayMoment[]>([])
 type MomentFilter = 'all' | 'video' | 'pgc' | 'article'
-const momentFilters = computed<Array<{ value: MomentFilter, label: string }>>(() => [
+
+const moments = shallowRef<DisplayMoment[]>([])
+const momentFilters = computed<Array<{ value: MomentFilter; label: string }>>(() => [
   { value: 'all', label: t('moments.filter_all') },
   { value: 'video', label: t('moments.filter_video') },
   { value: 'pgc', label: t('moments.filter_pgc') },
   { value: 'article', label: t('moments.filter_article') },
 ])
 const activeMomentFilter = ref<MomentFilter>('all')
-interface MomentsFeedCacheEntry {
-  items: DisplayMoment[]
-  offset: string
-  updateBaseline: string
-  hasMore: boolean
-  updatedAt: number
-  continuation?: {
-    items: DisplayMoment[]
-    offset: string
-    updateBaseline: string
-    hasMore: boolean
-  }
-}
-type MomentsFeedCache = Partial<Record<MomentFilter, MomentsFeedCacheEntry>>
-let resolveMomentsFeedCacheReady: (() => void) | undefined
-const momentsFeedCacheReady = new Promise<void>((resolve) => {
-  resolveMomentsFeedCacheReady = resolve
-})
-let momentsCacheWriteTimer: number | undefined
-let pendingMomentsCacheWrite: (() => void | Promise<void>) | undefined
-const debounceMomentsCacheWrite: StorageEventFilter = (invoke) => {
-  pendingMomentsCacheWrite = invoke
-  if (momentsCacheWriteTimer !== undefined)
-    window.clearTimeout(momentsCacheWriteTimer)
-  momentsCacheWriteTimer = window.setTimeout(() => {
-    momentsCacheWriteTimer = undefined
-    const pendingWrite = pendingMomentsCacheWrite
-    pendingMomentsCacheWrite = undefined
-    void pendingWrite?.()
-  }, 500)
-}
-
-function flushMomentsCacheWrite() {
-  if (momentsCacheWriteTimer !== undefined)
-    window.clearTimeout(momentsCacheWriteTimer)
-  momentsCacheWriteTimer = undefined
-  const pendingWrite = pendingMomentsCacheWrite
-  pendingMomentsCacheWrite = undefined
-  void pendingWrite?.()
-}
-
-const momentsFeedCache = useStorageLocal<MomentsFeedCache>('momentsFeedCache', {}, {
-  deep: false,
-  eventFilter: debounceMomentsCacheWrite,
-  shallow: true,
-  writeDefaults: false,
-  onReady: () => resolveMomentsFeedCacheReady?.(),
-})
-type MomentGroup = 'all' | 'wanted'
-const activeMomentGroup = ref<MomentGroup>('all')
-/** 只保留“想看”尚未扫描的缓存段；已展示数据交给虚拟列表管理。 */
-let wantedFeedBuffer: MomentsFeedCacheEntry | undefined
 const portalUser = ref<MomentsPortalUser | null>(null)
-const portalLiveUsers = ref<MomentsPortalLiveUser[]>([])
-const portalLiveCount = ref(0)
+const portalLiveUsers = shallowRef<MomentsSidebarLiveUser[]>([])
+const portalLiveCount = ref<number>()
+const supplementLiveUsers = shallowRef<MomentsSidebarLiveUser[]>([])
+const supplementLiveTotal = ref<number>()
+const nextSidebarLivePage = ref<number>()
+const sidebarLiveLoadFailed = ref(false)
+const sidebarLiveRequest = shallowRef<AbortController>()
+const isSidebarLiveLoading = computed(() => Boolean(sidebarLiveRequest.value))
+const momentsAccount = computed(getCurrentMomentsAccountId)
+// 保留动态 portal 接口的常看排序，再用顶栏直播接口去重补全其余开播项。
+const sidebarLiveUsers = computed<MomentsSidebarLiveUser[]>(
+  () => mergeSidebarLiveUsers(portalLiveUsers.value, supplementLiveUsers.value, false).users,
+)
+const sidebarLiveTotal = computed<number | undefined>(() => {
+  const reportedTotal = supplementLiveTotal.value ?? portalLiveCount.value
+  if (reportedTotal !== undefined) return Math.max(reportedTotal, sidebarLiveUsers.value.length)
+  return sidebarLiveUsers.value.length > 0 ? sidebarLiveUsers.value.length : undefined
+})
+const layout = computed(() => settings.value.momentsLayout)
+const liveEnabled = computed(
+  () => settings.value.momentsSidebarShowLive && layout.value.preset !== 'immersive',
+)
+const showSidebarLiveCard = computed(
+  () =>
+    liveEnabled.value &&
+    (sidebarLiveUsers.value.length > 0 ||
+      (portalLiveCount.value !== 0 && (isSidebarLiveLoading.value || sidebarLiveLoadFailed.value))),
+)
 const portalUpList = ref<MomentsPortalUpItem[]>([])
-/** 选中的经常访问 UP 主 mid；空字符串表示“全部动态” */
+/** 选中的经常访问 UP 主 mid；空字符串表示未选中单个 UP 主 */
 const selectedHostMid = ref('')
+/** 选中的关注分组 tagid；null 表示未按分组查看 */
+const selectedGroupId = ref<number | null>(null)
+const groupLoadMorePaused = ref(false)
+const groupEmptyScanCount = ref(0)
+const groupAggregateStrategy = ref<MomentsGroupAggregateStrategy>('empty')
+const groupLoadFailed = ref(false)
+let groupAggregateState: MomentsGroupAggregateState = createMomentsGroupAggregateState()
+const groupMemberMidsCache = new Map<number, number[]>()
+let pinnedGroupsSyncToken = 0
 const isPortalLoading = ref(true)
-const upListScrollerRef = ref<HTMLElement | null>(null)
-const canScrollUpListLeft = ref(false)
-const canScrollUpListRight = ref(false)
-let upListResizeObserver: ResizeObserver | undefined
+let portalAccountId: number | undefined
 const showMomentsSidebar = ref(true)
 const showMomentsRightbar = ref(true)
-const pinnedListExpanded = ref(false)
-let pinnedListCollapseTimer = 0
-const UP_LIST_ITEM_WIDTH = 72
-const UP_LIST_ITEM_GAP = 4
-const PINNED_DIVIDER_SPACE = 10
-const momentColumns = ref<DisplayMoment[][]>([])
+const momentColumns = shallowRef<DisplayMoment[][]>([])
 const selectedMoment = ref<DisplayMoment | null>(null)
 const detailFrameUrl = ref('')
+const detailExternalUrl = ref('')
 const detailFrameLoaded = ref(false)
 const lotteryDialogUrl = ref('')
 const detailIframeRef = ref<HTMLIFrameElement | null>(null)
@@ -214,21 +263,38 @@ const detailImageViewerSource = shallowRef<Window | null>(null)
 let detailImageViewerTrigger: HTMLElement | null = null
 let detailLoadTimer: ReturnType<typeof setTimeout> | null = null
 let detailFocusRetryTimer: ReturnType<typeof setTimeout> | null = null
+const pageRef = ref<HTMLElement | null>(null)
 const layoutRef = ref<HTMLElement | null>(null)
+let cachedGridOffsetTop: number | null = null
+let cachedViewportHeight = 0
+let lastObservedLayoutWidth = 0
+let lastObservedGridWidth = 0
+
+function readViewportScrollTop(viewport = scrollViewportRef.value): number {
+  if (!viewport || isDocumentScrollViewport(viewport)) return window.scrollY || 0
+  return viewport.scrollTop
+}
+
+function refreshLayoutGeometryCache() {
+  const viewport = scrollViewportRef.value
+  const isDocRoot = !viewport || isDocumentScrollViewport(viewport)
+  cachedViewportHeight = Math.max(
+    1,
+    isDocRoot ? window.innerHeight : viewport.clientHeight || window.innerHeight,
+  )
+  const scrollTop = readViewportScrollTop(viewport)
+  const viewportTop = !isDocRoot && viewport ? viewport.getBoundingClientRect().top : 0
+
+  if (gridRef.value && gridRef.value.isConnected) {
+    cachedGridOffsetTop = gridRef.value.getBoundingClientRect().top - viewportTop + scrollTop
+  } else {
+    cachedGridOffsetTop = null
+  }
+}
 const gridRef = ref<HTMLElement | null>(null)
-/** 与 .moments-grid__column 的 gap 及 CSS 变量联动，虚拟滚动测量按此计算。 */
-const GRID_GAP = 20
-/** 与 .moments-layout 的 column-gap(--bew-space-6) 一致。 */
-const LAYOUT_GAP = 24
-const CARD_MAX_WIDTH_BY_COLUMNS = {
-  1: 720,
-  2: 610,
-} as const
 const CARD_MIN_WIDTH = 360
-const CARD_COMPACT_MIN_WIDTH = 260
-const SIDEBAR_WIDTH = 248
 const gridColumnCount = ref(1)
-const gridCardWidth = ref<number>(CARD_MAX_WIDTH_BY_COLUMNS[1])
+const gridCardWidth = ref(defaultCardWidths[1])
 let rebalanceTimer: ReturnType<typeof setTimeout> | null = null
 const hoveredMediaId = ref('')
 let previewEnterTimer: ReturnType<typeof setTimeout> | undefined
@@ -241,15 +307,21 @@ function cancelPendingPreview() {
 watch(hoveredMediaId, cancelPendingPreview, { flush: 'sync' })
 onBeforeUnmount(cancelPendingPreview)
 
-const previewUrls = reactive<Record<string, string>>({})
+const previewUrl = ref('')
+const previewBackupUrls = ref<string[]>([])
+let loadPcPreview: (() => Promise<void>) | undefined
 const likingMomentIds = reactive(new Set<string>())
 const reservationLoadingMomentIds = reactive(new Set<string>())
-const watchLaterLoadingMomentIds = reactive(new Set<string>())
+/** 当前展开了评论区或转发面板的卡片 id，防止瀑布流列尾重排搬动正在阅读的卡片。 */
+const expandedPanelMomentIds = new Set<string>()
+function handlePanelExpandedChange(momentId: string, expanded: boolean) {
+  if (expanded) expandedPanelMomentIds.add(momentId)
+  else expandedPanelMomentIds.delete(momentId)
+}
 const videoCidCache = new Map<string, number>()
 const videoCidRequests = new Map<string, Promise<number | undefined>>()
 const videoAspectRatios = reactive<Record<string, number>>({})
 const cardHeights = reactive<Record<string, number>>({})
-const visibleMomentIds = reactive(new Set<string>())
 const readyCardIds = reactive(new Set<string>())
 const enteringCardIds = reactive(new Set<string>())
 const revealedCardIds = new Set<string>()
@@ -260,20 +332,83 @@ interface VirtualColumn {
   bottomPad: number
   items: DisplayMoment[]
 }
-const virtualColumns = ref<VirtualColumn[]>([])
+const virtualColumns = shallowRef<VirtualColumn[]>([])
+const userRelationStore = useUserRelationStore()
+// 滚动期间延迟同步关系范围，避免连续跨行时在滚动帧内遍历卡片并频繁触发查询。
+const settledVirtualColumns = shallowRef<VirtualColumn[]>([])
+let relationRangeSyncTimer: ReturnType<typeof setTimeout> | null = null
+
+function clearRelationRangeSyncTimer() {
+  if (relationRangeSyncTimer !== null) {
+    clearTimeout(relationRangeSyncTimer)
+    relationRangeSyncTimer = null
+  }
+}
+
+watch(virtualColumns, (nextColumns) => {
+  clearRelationRangeSyncTimer()
+  const nextEmpty = nextColumns.every((column) => column.items.length === 0)
+  const prevEmpty = settledVirtualColumns.value.every((column) => column.items.length === 0)
+  // 首屏初始化或清空列表时立即同步；滚动切换窗口则等待 200ms 停稳后再批量同步。
+  if (nextEmpty || prevEmpty) {
+    settledVirtualColumns.value = nextColumns
+    return
+  }
+  relationRangeSyncTimer = setTimeout(() => {
+    relationRangeSyncTimer = null
+    settledVirtualColumns.value = nextColumns
+  }, 200)
+})
+
+onActivated(() => {
+  clearRelationRangeSyncTimer()
+  settledVirtualColumns.value = virtualColumns.value
+})
+onDeactivated(clearRelationRangeSyncTimer)
+onBeforeUnmount(clearRelationRangeSyncTimer)
+
+const relationScopeMids = computed(() => {
+  const accountMid = userRelationStore.accountMid
+  if (!accountMid) return { retain: [] as number[], query: [] as number[] }
+
+  const shouldQuery =
+    settings.value.videoCardContextMenuConfig.find((item) => item.key === 'followUser')?.visible ??
+    true
+
+  const retainSet = new Set<number>()
+  const querySet = new Set<number>()
+  for (const column of settledVirtualColumns.value) {
+    for (const moment of column.items) {
+      const mid = Number(moment.author.mid)
+      if (!Number.isSafeInteger(mid) || mid <= 0) continue
+
+      retainSet.add(mid)
+      if (shouldQuery && mid !== accountMid) querySet.add(mid)
+    }
+  }
+  return { retain: [...retainSet], query: [...querySet] }
+})
+
+useUserRelationScope(
+  () => relationScopeMids.value.retain,
+  () => relationScopeMids.value.query,
+)
 let columnMetrics: MasonryColumnMetrics[] = []
-const cardMetricPositions = new Map<string, { column: number, index: number }>()
+let mountedColumnWindows: { start: number; end: number; topPad: number }[] = []
+let pendingVirtualSettle = false
+let virtualSettleTimer: ReturnType<typeof setTimeout> | null = null
+let virtualSettleRaf = 0
+let lastVirtualScrollAt = 0
+const MOMENTS_SETTLE_DELAY_MS = 150
+let stopDocumentScroll: (() => void) | undefined
+const cardMetricPositions = new Map<string, { column: number; index: number }>()
 /** 单图宽高比（宽/高），用于图文卡片比例和详情视频的封面比例兜底 */
 const coverRatios = reactive<Record<string, number>>({})
 
-function getSafeImageRatio(width: number, height: number) {
-  const ratio = width / height
-  return Number.isFinite(ratio) && ratio > 0 ? ratio : undefined
-}
 let gridObserver: ResizeObserver | undefined
 let liveFlvPlayer: any = null
-let liveHlsPlayer: any = null
-let activePreviewVideo: { id: string, element: HTMLVideoElement } | null = null
+let activePreviewVideo: { id: string; element: HTMLVideoElement } | null = null
+let previewPlaybackAbort: AbortController | null = null
 let previewPlaybackGeneration = 0
 const isLoading = ref(false)
 const isInitialLoading = ref(true)
@@ -282,37 +417,144 @@ const offset = ref('')
 const updateBaseline = ref('')
 /** 按 UP 主筛选时 feed/all 的 page，从 1 递增 */
 const momentsFeedPage = ref(1)
-const { handlePageRefresh, handleReachBottom, mainAppRef, openSettings, scrollViewportRef } = useBewlyApp()
-
-function resetMomentsScroll() {
-  if (scrollViewportRef.value)
-    scrollViewportRef.value.scrollTop = 0
+/** 上次看到定位：未读视频动态 ID（新到旧），仅全部动态的“全部/视频投稿”使用 */
+const unreadMomentIds = ref<string[]>([])
+/** 本轮从上次看到的位置开始加载，已加载内容之上还有更新的动态 */
+const hasNewerMoments = ref(false)
+const isLoadingNewerMoments = ref(false)
+/** 停留在最新列表时手动点击「有新动态」的加载状态与失败重试标记 */
+const isLoadingLiveNewMoments = ref(false)
+const hasSyncedHeadRead = ref(false)
+const liveNewMomentsPendingRetry = ref(false)
+/** 已加载原始条目中最新的动态 ID，用作向上加载与新动态检测的衔接点 */
+const newestLoadedMomentId = ref('')
+/** 本轮从中段开始加载，列表不是 feed 头部 */
+let isLastSeenSession = false
+/** “回到最新”后的下一次重置跳过定位，直接从顶部加载 */
+let skipLastSeenOnce = false
+/** 跳到上次看到的位置时复用的未读 ID：首页请求后服务端已读位置已推进，重新请求只会得到空列表 */
+let pendingLastSeenIds: string[] | null = null
+/** 向上插入的卡片按估算高度排布，实测高度变化时据此补偿滚动位置 */
+const prependedCardIds = new Set<string>()
+/**
+ * 各列顶部已回收卡片占据的高度（含间距），即当前首张卡片在列内的顶部位置。
+ * 回收时按各列共同的部分整体收起并补偿滚动，剩余部分以顶部 spacer 保持布局不变。
+ */
+let columnHeadOffsets: number[] = []
+/** 本轮浏览已回收过列表顶部的动态 */
+const hasTrimmedHead = ref(false)
+/** 视口已接近被回收区域，显示重新加载入口 */
+const isNearTrimmedHead = ref(false)
+let headTrimTimer: ReturnType<typeof setTimeout> | null = null
+/** 分页后正在等待恢复滚动位置，此时回收会被恢复覆盖 */
+let pendingPaginationScrollRestores = 0
+const { handlePageRefresh, handleReachBottom, mainAppRef, scrollViewportRef } = useBewlyApp()
+function isDocumentScrollViewport(viewport: HTMLElement | null | undefined): boolean {
+  if (!viewport || typeof document === 'undefined') return false
+  return (
+    viewport === document.scrollingElement ||
+    viewport === document.documentElement ||
+    viewport === document.body
+  )
 }
 
-const OVERSCAN_PX = 1200
-const MAX_PREVIEW_CACHE = 12
+function resetMomentsScroll() {
+  scrollIntent.reset()
+  if (scrollViewportRef.value) scrollViewportRef.value.scrollTop = 0
+}
+
+/** 挂载窗口留半屏缓冲，已挂载卡片留一屏缓冲，减少小幅往返滚动时的重挂载。 */
+const MOMENTS_RENDER_BUFFER_PX = 480
+const MOMENTS_RETAIN_BUFFER_PX = 720
 const MAX_VIDEO_CID_CACHE = 80
 /** 首屏最多再补 1 页把视口填满；之后只随滚动请求 */
 const MAX_POST_LOAD_AUTOFILL_PAGES = 1
-const WANTED_SCAN_LIMIT = 100
 /** 开启类型过滤时单次最多请求的原始动态页数 */
 const FILTERED_MAX_REQUEST_PAGES = 2
-/** 仅限制持久化缓存，不能作为动态浏览或“想看”扫描的上限。 */
-const MOMENTS_CACHE_MAX_ITEMS = 1000
-const MOMENTS_CACHE_TTL_MS = 3 * 24 * 60 * 60 * 1000
+/** 超过阈值后回收视口上方的早期动态，留出余量避免每加载一页都回收。 */
+const MOMENTS_MEMORY_MAX_ITEMS = 160
+const MOMENTS_MEMORY_TRIM_TARGET = 120
+/** 只回收底边高于视口顶部至少这么多屏的卡片 */
+const MOMENTS_TRIM_KEEP_SCREENS = 2
+/** 未读超过该数量时才从上次看到的位置开始加载，否则分界点就在首屏 */
+const MOMENTS_LAST_SEEN_MIN_UNREAD = 8
+/** 定位后保留在分界点上方的未读条数 */
+const MOMENTS_LAST_SEEN_CONTEXT = 2
+/** 每次向上加载跨越的未读视频条数 */
+const MOMENTS_LAST_SEEN_STEP = 10
 /** 虚拟瀑布流需要在全局哨兵进入视口前主动预取，避免高度修正后漏掉相交事件 */
 const LOAD_MORE_AHEAD_PX = 640
-const DETAIL_DIALOG_MIN_WIDTH = 860
-let attachedScrollViewport: HTMLElement | null = null
+let attachedScrollTarget: EventTarget | null = null
 let cardMeasureObserver: ResizeObserver | undefined
 let visibilityObserver: IntersectionObserver | undefined
 /** 最近滚动时间，用于避免滚动中重排导致抖动 */
 let lastScrollAt = 0
 /** 重置后尚未滚动时不自动连刷，避免首屏连打多页才出内容 */
 let hasFeedScrollSinceReset = false
+const scrollIntent = createMomentsScrollIntent(readViewportScrollTop, maybeLoadNewerNearTop)
+
+function isNestedScrollable(target: EventTarget | null, boundary: HTMLElement | null): boolean {
+  let el = target instanceof Element ? target : null
+  while (el && el !== boundary) {
+    if (el instanceof HTMLElement) {
+      if (
+        el.classList.contains('moments-up-list__scroller') ||
+        el.classList.contains('moments-up-list__pinned')
+      ) {
+        if (el.scrollWidth > el.clientWidth) return true
+      }
+      if (el.scrollHeight > el.clientHeight) {
+        const overflowY = getComputedStyle(el).overflowY
+        if (overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'overlay') return true
+      }
+    }
+    el = el.parentElement
+  }
+  return false
+}
+
+function handlePageScrollInput(event: WheelEvent | TouchEvent) {
+  if (!hasNewerMoments.value) return
+  if (
+    selectedMoment.value ||
+    event.defaultPrevented ||
+    isNestedScrollable(event.target, pageRef.value)
+  )
+    return scrollIntent.reset()
+  if ('deltaY' in event) {
+    if (Math.abs(event.deltaX) > Math.abs(event.deltaY)) return scrollIntent.reset()
+    scrollIntent.wheel(event)
+  } else if (event.type === 'touchstart') scrollIntent.touchstart(event)
+  else scrollIntent.touchmove(event)
+}
+
+function getCurrentMomentsAccountId(): number | undefined {
+  // nav 明确登出后 Cookie 可能仍未清除。登录期间优先识别切号后的新 Cookie，
+  // 同时读取响应式 mid，让顶栏清空或补齐用户资料时重新核对账号。
+  if (!topBarStore.isLogin) return undefined
+  const storeMid = topBarStore.userInfo.mid
+  return parseDedeUserID(document.cookie) ?? storeMid
+}
+
+function handleViewportPointerDown(event: PointerEvent) {
+  scrollIntent.pointerdown(event, scrollViewportRef.value)
+}
+
+function handleUserScrollKeydown(event: KeyboardEvent) {
+  if (selectedMoment.value || isLayoutEditing.value || settingsOverlayVisible.value) return
+  const target = event.composedPath()[0]
+  if (
+    target === document.body ||
+    target === document.documentElement ||
+    target === scrollViewportRef.value ||
+    (target instanceof Node && pageRef.value?.contains(target))
+  )
+    scrollIntent.keydown(event)
+}
 let virtualRaf = 0
 let isMomentsDisposed = false
 let feedRequestToken = 0
+const feedAccountId = ref<number | undefined>()
 let portalRequestToken = 0
 let suppressBottomRebalanceUntil = 0
 const detailImageViewerDragging = ref(false)
@@ -323,80 +565,117 @@ let detailImageViewerDragOriginY = 0
 /** 高度已稳定的卡片，避免反复 Resize 微抖动 */
 const settledHeights = new Set<string>()
 
-const wantedUserMids = computed(() => new Set(momentsWantedUsers.value.map(user => user.mid)))
-const pinnedUserMids = computed(() => new Set(momentsPinnedUsers.value.map(user => user.mid)))
-const visiblePortalUpList = computed(() =>
-  portalUpList.value.filter(up => !pinnedUserMids.value.has(up.mid)),
+const pinnedUserMids = computed(() => new Set(momentsPinnedUsers.value.map((user) => user.mid)))
+const visiblePinnedGroups = computed(() =>
+  momentsPinnedGroups.value.slice(0, MAX_MOMENTS_PINNED_GROUPS),
 )
-const showMomentsUpList = computed(() =>
-  settings.value.momentsShowUpList
-  && (
-    isPortalLoading.value
-    || portalUpList.value.length > 0
-    || momentsPinnedUsers.value.length > 0
-    || settings.value.momentsEnableWantedFilter
-  ),
+const configuredWidgets = computed(() =>
+  resolveMomentsContainers(layout.value, settings.value, isLayoutEditing.value),
 )
-
-const pinnedListCount = computed(() => Math.max(1, momentsPinnedUsers.value.length))
-const pinnedCollapsedWidth = computed(() => PINNED_DIVIDER_SPACE + UP_LIST_ITEM_WIDTH)
-const pinnedExpandedWidth = computed(() => {
-  if (!momentsPinnedUsers.value.length)
-    return PINNED_DIVIDER_SPACE + 80
-  return PINNED_DIVIDER_SPACE
-    + pinnedListCount.value * UP_LIST_ITEM_WIDTH
-    + Math.max(0, pinnedListCount.value - 1) * UP_LIST_ITEM_GAP
+const visiblePortalUpList = computed(() => {
+  const { left, top, right } = configuredWidgets.value
+  return [...left, ...top, ...right].includes('pinned')
+    ? portalUpList.value.filter((up) => !pinnedUserMids.value.has(up.mid))
+    : portalUpList.value
 })
-const isPinnedListExpanded = computed(() =>
-  isLayoutEditing.value
-  || pinnedListExpanded.value
-  || momentsPinnedUsers.value.length <= 1,
-)
 
-function expandPinnedList() {
-  if (pinnedListCollapseTimer) {
-    clearTimeout(pinnedListCollapseTimer)
-    pinnedListCollapseTimer = 0
+function hasWidgetContent(widget: MomentsWidget) {
+  if (isLayoutEditing.value) return true
+  switch (widget) {
+    case 'groups':
+      return visiblePinnedGroups.value.length > 0
+    case 'pinned':
+      return momentsPinnedUsers.value.length > 0
+    case 'frequent':
+      return isPortalLoading.value || visiblePortalUpList.value.length > 0
+    case 'user':
+      return isPortalLoading.value || !!portalUser.value
+    case 'live':
+      return isPortalLoading.value || showSidebarLiveCard.value
+    default:
+      return true
   }
-  pinnedListExpanded.value = true
 }
 
-function collapsePinnedList() {
-  if (pinnedListCollapseTimer)
-    clearTimeout(pinnedListCollapseTimer)
-  pinnedListCollapseTimer = window.setTimeout(() => {
-    pinnedListExpanded.value = false
-    pinnedListCollapseTimer = 0
-  }, 120)
-}
+const availableWidgets = computed(() => ({
+  left: configuredWidgets.value.left.filter(hasWidgetContent),
+  top: configuredWidgets.value.top.filter(hasWidgetContent),
+  right: configuredWidgets.value.right.filter(hasWidgetContent),
+}))
 
-function handlePinnedListFocusOut(event: FocusEvent) {
-  const next = event.relatedTarget
-  if (next instanceof Node && (event.currentTarget as Node | null)?.contains(next))
-    return
-  collapsePinnedList()
-}
-
-onBeforeUnmount(() => {
-  if (pinnedListCollapseTimer)
-    clearTimeout(pinnedListCollapseTimer)
-  flushMomentsCacheWrite()
+// 侧栏收起时仍把 UP 与分组筛选带到顶部，不改写已保存的位置。
+const displayedWidgets = computed(() => {
+  const { left, top, right } = availableWidgets.value
+  return {
+    left: showMomentsSidebar.value ? left : [],
+    top: [
+      ...(!showMomentsSidebar.value ? left.filter(isNavigationWidget) : []),
+      ...top,
+      ...(!showMomentsRightbar.value ? right.filter(isNavigationWidget) : []),
+    ],
+    right: showMomentsRightbar.value ? right : [],
+  }
 })
+const navigationOrder = computed(() => {
+  const { left, top, right } = displayedWidgets.value
+  return [...left, ...top, ...right].filter(isNavigationWidget)
+})
+const widgetProps = computed(() => ({
+  portalUser: portalUser.value,
+  isPortalLoading: isPortalLoading.value,
+  firstNavigation: navigationOrder.value[0],
+  live: {
+    sidebarLiveUsers: sidebarLiveUsers.value,
+    sidebarLiveTotal: sidebarLiveTotal.value,
+    isSidebarLiveLoading: isSidebarLiveLoading.value,
+    sidebarLiveLoadFailed: sidebarLiveLoadFailed.value,
+  },
+  navigation: {
+    visiblePinnedGroups: visiblePinnedGroups.value,
+    visiblePortalUpList: visiblePortalUpList.value,
+    selectedHostMid: selectedHostMid.value,
+    selectedGroupId: selectedGroupId.value,
+  },
+  onUp: handleUpFilterChange,
+  onGroup: handleGroupFilterChange,
+  onMore: loadSidebarLivePage,
+}))
 
-function httpsUrl(url = '') {
-  return url.replace(/^http:/, 'https:')
-}
+const BILIBILI_DETAIL_IMAGE_HOST_RE = /(?:^|\.)(?:hdslb|biliimg)\.com$/i
+const BILIBILI_DETAIL_BFS_HASH_RE = /\/bfs\/[^/]+\/(?:[^/]+\/)*([0-9a-f]{32,40})$/i
 
 function getDetailImageUrlKey(url: string) {
-  const path = httpsUrl(url.trim())
-    .replace(/@[^/?#]*(?=[?#]|$)/, '')
-    .split(/[?#]/, 1)[0]
-  const isGif = /\.gif$/i.test(path)
-  return `${path.replace(/\.(?:avif|webp|gif|jpe?g|png)$/i, '').toLowerCase()}|${isGif ? 'gif' : 'static'}`
+  const normalized = httpsUrl(url.trim())
+  try {
+    const parsed = new URL(normalized)
+    const host = parsed.hostname.toLowerCase()
+    const cleanPath = parsed.pathname
+      .replace(/(?:@|%40)[^/]*$/, '')
+      .replace(/![^/]*$/, '')
+      .replace(/(?:_?\.(?:avif|webp|gif|jpe?g|png|heic|bmp))+$/i, '')
+      .toLowerCase()
+    if (BILIBILI_DETAIL_IMAGE_HOST_RE.test(host)) {
+      const hashMatch = BILIBILI_DETAIL_BFS_HASH_RE.exec(cleanPath)
+      if (hashMatch) return `bili-bfs:${hashMatch[1]}`
+      return `bili-cdn:${cleanPath}`
+    }
+    return `${host}${cleanPath}`
+  } catch {
+    return normalized
+      .split(/[?#]/, 1)[0]
+      .replace(/(?:@|%40)[^/]*$/, '')
+      .replace(/![^/]*$/, '')
+      .replace(/(?:_?\.(?:avif|webp|gif|jpe?g|png|heic|bmp))+$/i, '')
+      .toLowerCase()
+  }
 }
 
-function isOriginalDetailImageUrl(url: string) {
-  return /\.(?:gif|jpe?g|png)$/i.test(url.split(/[?#]/, 1)[0])
+function getDetailImageFormatPriority(url: string) {
+  const path = url.split(/[?#]/, 1)[0]
+  if (/\.gif$/i.test(path)) return 3
+  if (/\.(?:png|jpe?g)$/i.test(path)) return 2
+  if (/\.(?:webp|avif)$/i.test(path)) return 1
+  return 0
 }
 
 function normalizeDetailImageViewerPayload(value: unknown, requestedIndex: unknown) {
@@ -405,14 +684,13 @@ function normalizeDetailImageViewerPayload(value: unknown, requestedIndex: unkno
   const sourceIndexes: number[] = []
   if (Array.isArray(value)) {
     value.forEach((rawUrl, sourceIndex) => {
-      if (typeof rawUrl !== 'string' || !rawUrl.trim())
-        return
+      if (typeof rawUrl !== 'string' || !rawUrl.trim()) return
       const url = httpsUrl(rawUrl.trim())
       const key = getDetailImageUrlKey(url)
       const existingIndex = urlIndexes.get(key)
       if (existingIndex !== undefined) {
         sourceIndexes[sourceIndex] = existingIndex
-        if (isOriginalDetailImageUrl(url) && !isOriginalDetailImageUrl(urls[existingIndex]))
+        if (getDetailImageFormatPriority(url) > getDetailImageFormatPriority(urls[existingIndex]))
           urls[existingIndex] = url
         return
       }
@@ -426,57 +704,156 @@ function normalizeDetailImageViewerPayload(value: unknown, requestedIndex: unkno
   const sourceIndex = Number(requestedIndex)
   const mappedIndex = Number.isInteger(sourceIndex) ? sourceIndexes[sourceIndex] : undefined
   return {
-    index: mappedIndex === undefined
-      ? Math.min(limitedUrls.length - 1, Math.max(0, Number(requestedIndex) || 0))
-      : Math.min(limitedUrls.length - 1, mappedIndex),
+    index:
+      mappedIndex === undefined
+        ? Math.min(limitedUrls.length - 1, Math.max(0, Number(requestedIndex) || 0))
+        : Math.min(limitedUrls.length - 1, mappedIndex),
     urls: limitedUrls,
   }
 }
 
-function normalizeRichTextJumpUrl(url = '') {
-  if (!url)
-    return ''
+function parseNonNegativeInteger(value: number | string | undefined | null): number | undefined {
+  if (value === undefined || value === null || value === '') return undefined
+  const parsed = Number(value)
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : undefined
+}
 
-  try {
-    const normalized = new URL(url.startsWith('//') ? `https:${url}` : url, 'https://www.bilibili.com')
-    return normalized.protocol === 'http:' || normalized.protocol === 'https:'
-      ? httpsUrl(normalized.toString())
-      : ''
-  }
-  catch {
-    return ''
+function normalizeLiveId(value: string | number | undefined | null): string | undefined {
+  if (value === undefined || value === null) return undefined
+  const normalized = String(value).trim()
+  return normalized && normalized !== '0' ? normalized : undefined
+}
+
+function normalizeLiveLink(link: string | undefined, roomId: string | undefined): string {
+  const trimmed = link?.trim()
+  if (trimmed) return httpsUrl(trimmed.startsWith('//') ? `https:${trimmed}` : trimmed)
+  return roomId ? `https://live.bilibili.com/${roomId}` : ''
+}
+
+function createSidebarLiveUser(params: {
+  roomId?: string | number
+  mid?: string | number
+  link?: string
+  face?: string
+  uname?: string
+  title?: string
+}): MomentsSidebarLiveUser | null {
+  const roomId = normalizeLiveId(params.roomId)
+  const mid = normalizeLiveId(params.mid)
+  const link = normalizeLiveLink(params.link, roomId)
+  if (!link) return null
+  const key = mid ? `mid:${mid}` : roomId ? `room:${roomId}` : link
+  return {
+    key,
+    roomId,
+    mid,
+    link,
+    face: String(params.face || ''),
+    uname: String(params.uname || ''),
+    title: String(params.title || ''),
   }
 }
 
-function getSidebarAvatarUrl(url = '', size = 96) {
-  const normalized = httpsUrl(url).replace(/@[^/]*$/, '')
-  if (!normalized || !/hdslb\.com|biliimg\.com|bilibili\.com/.test(normalized))
-    return normalized
-  return `${normalized}@${size}w_${size}h_1c.webp`
+function mergeSidebarLiveUsers(
+  existing: MomentsSidebarLiveUser[],
+  incoming: MomentsSidebarLiveUser[],
+  overwriteExisting = true,
+): { users: MomentsSidebarLiveUser[]; addedCount: number } {
+  if (!incoming.length) return { users: existing, addedCount: 0 }
+
+  const merged = [...existing]
+  const indexByRoomId = new Map<string, number>()
+  const indexByMid = new Map<string, number>()
+  const indexByLink = new Map<string, number>()
+
+  const registerIndex = (user: MomentsSidebarLiveUser, index: number, onlyIfMissing = false) => {
+    if (user.roomId && (!onlyIfMissing || !indexByRoomId.has(user.roomId)))
+      indexByRoomId.set(user.roomId, index)
+    if (user.mid && (!onlyIfMissing || !indexByMid.has(user.mid))) indexByMid.set(user.mid, index)
+    if (user.link && (!onlyIfMissing || !indexByLink.has(user.link)))
+      indexByLink.set(user.link, index)
+  }
+
+  merged.forEach((user, index) => registerIndex(user, index))
+
+  let addedCount = 0
+  for (const user of incoming) {
+    const existingIndex =
+      (user.roomId !== undefined ? indexByRoomId.get(user.roomId) : undefined) ??
+      (user.mid !== undefined ? indexByMid.get(user.mid) : undefined) ??
+      (!user.roomId && !user.mid && user.link ? indexByLink.get(user.link) : undefined)
+
+    if (existingIndex !== undefined) {
+      if (overwriteExisting) {
+        merged[existingIndex] = user
+        registerIndex(user, existingIndex)
+      } else {
+        registerIndex(user, existingIndex, true)
+      }
+      continue
+    }
+
+    const nextIndex = merged.length
+    merged.push(user)
+    registerIndex(user, nextIndex)
+    addedCount += 1
+  }
+
+  return { users: merged, addedCount }
+}
+
+function normalizePortalLiveUsers(
+  items: MomentsPortalLiveUser[] | null | undefined,
+): MomentsSidebarLiveUser[] {
+  if (!Array.isArray(items) || !items.length) return []
+  const normalized = items
+    .map((item) =>
+      createSidebarLiveUser({
+        roomId: item?.room_id,
+        mid: item?.mid,
+        link: item?.jump_url,
+        face: item?.face,
+        uname: item?.uname,
+        title: item?.title,
+      }),
+    )
+    .filter((item): item is MomentsSidebarLiveUser => item !== null)
+  return mergeSidebarLiveUsers([], normalized, false).users
+}
+
+function normalizeTopBarLiveUser(
+  item: MomentsTopBarLiveUser | null | undefined,
+): MomentsSidebarLiveUser | null {
+  if (!item) return null
+  return createSidebarLiveUser({
+    roomId: item.roomid,
+    mid: item.uid,
+    link: item.link,
+    face: item.face,
+    uname: item.uname,
+    title: item.title,
+  })
 }
 
 function extractPortalUpListItems(
   upList: MomentsPortalUpList | MomentsPortalUpListItem[] | undefined,
 ): MomentsPortalUpListItem[] {
-  if (!upList)
-    return []
-  if (Array.isArray(upList))
-    return upList
-  if (Array.isArray(upList.items))
-    return upList.items
+  if (!upList) return []
+  if (Array.isArray(upList)) return upList
+  if (Array.isArray(upList.items)) return upList.items
   return []
 }
 
-function normalizePortalUpList(list: MomentsPortalResult['data'] | undefined): MomentsPortalUpItem[] {
+function normalizePortalUpList(
+  list: MomentsPortalResult['data'] | undefined,
+): MomentsPortalUpItem[] {
   const rawList = extractPortalUpListItems(list?.up_list)
 
   return rawList.reduce<MomentsPortalUpItem[]>((items, item) => {
-    if (!item || item.mid == null || item.mid === '')
-      return items
+    if (!item || item.mid == null || item.mid === '') return items
 
     const uname = String(item.uname || '').trim()
-    if (!uname)
-      return items
+    if (!uname) return items
 
     items.push({
       face: String(item.face || ''),
@@ -489,406 +866,19 @@ function normalizePortalUpList(list: MomentsPortalResult['data'] | undefined): M
   }, [])
 }
 
-function parseLiveInfo(content?: string) {
-  if (!content)
-    return null
-
-  try {
-    return JSON.parse(content).live_play_info || null
-  }
-  catch {
-    return null
-  }
-}
-
-function extractImageUrl(image: any) {
-  return extractImageMeta(image).url
-}
-
-function normalizeImageIdentity(url = '') {
-  return httpsUrl(url).replace(/@[^/?#]*/, '').replace(/[?#].*$/, '')
-}
-
-function extractImageMeta(image: any): { url: string, width?: number, height?: number } {
-  if (!image)
-    return { url: '' }
-  if (typeof image === 'string')
-    return { url: image }
-
-  const width = Number(image.width || image.img_width)
-  const height = Number(image.height || image.img_height)
-  return {
-    url: image.src || image.url || image.img_src || image.live_cover || '',
-    width: Number.isFinite(width) && width > 0 ? width : undefined,
-    height: Number.isFinite(height) && height > 0 ? height : undefined,
-  }
-}
-
-function collectContentImages(
-  drawItems: any[],
-  opus: any,
-  articleCovers: any[],
-  cover = '',
-) {
-  const sources = [
-    ...drawItems,
-    ...(opus?.pics || opus?.images || []),
-    ...articleCovers,
-  ].map(extractImageMeta).filter(item => item.url)
-
-  const seen = new Set<string>()
-  const unique: { url: string, width?: number, height?: number }[] = []
-  for (const item of sources) {
-    const key = normalizeImageIdentity(item.url)
-    if (!key || seen.has(key))
-      continue
-    seen.add(key)
-    unique.push(item)
-  }
-
-  if (!unique.length && cover)
-    unique.push({ url: cover })
-
-  return unique
-}
-
-function pickText(...values: any[]) {
-  for (const value of values) {
-    if (typeof value === 'string' && value.trim())
-      return value.trim()
-    if (value && typeof value === 'object') {
-      const nested = value.text || value.summary || value.content
-      if (typeof nested === 'string' && nested.trim())
-        return nested.trim()
-    }
-  }
-  return ''
-}
-
-function normalizeDescText(desc: any) {
-  if (!desc)
-    return ''
-  if (typeof desc === 'string')
-    return desc.trim()
-  return pickText(desc.text, desc)
-}
-
-function extractRichTextSegments(momentId: string, ...nodeLists: any[]): DisplayRichTextSegment[] {
-  const nodes = nodeLists.find(value => Array.isArray(value) && value.length)
-  if (!nodes)
-    return []
-
-  return nodes.flatMap((node: any) => {
-    const text = typeof node?.text === 'string'
-      ? node.text
-      : typeof node?.orig_text === 'string'
-        ? node.orig_text
-        : ''
-    const emoji = node?.emoji
-    const imageUrl = httpsUrl(emoji?.webp_url || emoji?.gif_url || emoji?.icon_url || '')
-    if (node?.type === 'RICH_TEXT_NODE_TYPE_EMOJI' && imageUrl) {
-      return [{
-        type: 'emoji' as const,
-        text: text || emoji?.text || t('moments.emoji'),
-        imageUrl,
-        size: Number(emoji?.size || 1),
-      }]
-    }
-
-    const isLottery = node?.type === 'RICH_TEXT_NODE_TYPE_LOTTERY'
-    const isAtMention = node?.type === 'RICH_TEXT_NODE_TYPE_AT'
-    const isSupportedLink = node?.type === 'RICH_TEXT_NODE_TYPE_TOPIC'
-      || node?.type === 'RICH_TEXT_NODE_TYPE_WEB'
-      || isAtMention
-      || isLottery
-    const rawJumpUrl = node?.jump_url
-      || (isLottery && /^\d+$/.test(momentId) ? `https://www.bilibili.com/h5/lottery/result?business_id=${momentId}&business_type=1&isWeb=1` : '')
-      || (isAtMention && node?.rid ? `https://space.bilibili.com/${node.rid}` : '')
-    const url = isSupportedLink || isMomentLotteryUrl(rawJumpUrl || '') ? normalizeRichTextJumpUrl(rawJumpUrl) : ''
-    if (text && url)
-      return [{ type: 'link' as const, text, url, isLottery: isLottery || isMomentLotteryUrl(url) }]
-
-    return text ? [{ type: 'text' as const, text }] : []
-  })
-}
-
-function extractOpusImages(opus: any) {
-  const pics = opus?.pics || opus?.images || []
-  return pics.map(extractImageUrl).filter(Boolean)
-}
-
-function extractBlockedInfo(blocked: any) {
-  if (!blocked || typeof blocked !== 'object')
-    return null
-  const hint = pickText(blocked.hint_message, blocked.title, blocked.desc)
-  const button = blocked.button || {}
-  return {
-    hint,
-    cover: httpsUrl(blocked.bg_img?.img_day || blocked.bg_img?.img_dark || blocked.icon?.img_day || blocked.icon?.img_dark || ''),
-    buttonText: pickText(button.text, t('moments.charged_unlock')),
-    buttonUrl: button.jump_url || '',
-  }
-}
-
-function getAdditionalActionText(button: any, isReservation = false) {
-  if (!button || typeof button !== 'object')
-    return t('moments.view')
-
-  // 预约按钮：status 1 为未预约，2 为已预约。仅预约附加卡按此解读 type，
-  // 否则投票等 type=1 的普通跳转按钮会被误判成「预约」。
-  if (isReservation && (Number(button.type) === 1 || Number(button.type) === 2)) {
-    return Number(button.status) === 2
-      ? pickText(button.check?.text, t('moments.reserved'))
-      : pickText(button.uncheck?.text, t('moments.reserve'))
-  }
-
-  return pickText(button.jump_style?.text, button.text, t('moments.view'))
-}
-
-function getMomentContent(item: any) {
-  const dynamic = item.modules?.module_dynamic || {}
-  const major = dynamic.major || {}
-  const author = item.modules?.module_author || {}
-  const basic = item.basic || {}
-  const iconBadge = author.icon_badge || {}
-  const isChargeExclusive = Boolean(
-    basic.is_only_fans
-    || iconBadge.text === '充电专属'
-    || major?.type === 'MAJOR_TYPE_BLOCKED'
-    || major?.blocked
-    || major?.upower_common,
-  )
-
-  const drawItems = major.draw?.items || []
-  const opusImages = extractOpusImages(major.opus)
-  const articleCovers = major.article?.covers || []
-  const imageMetas = collectContentImages(drawItems, major.opus, articleCovers)
-
-  const live = parseLiveInfo(major.live_rcmd?.content) || major.live || null
-  // ugc_season：合集订阅更新，字段形态接近 archive（bvid/aid/cover/jump_url）
-  const ugcSeason = major.ugc_season || null
-  const cover = live?.cover
-    || major.archive?.cover
-    || ugcSeason?.cover
-    || major.pgc?.cover
-    || major.opus?.cover
-    || major.common?.cover
-    || major.music?.cover
-    || major.upower_common?.cover
-  const archive = major.archive || ugcSeason || major.pgc || {}
-  const opus = major.opus || {}
-  const article = major.article || {}
-  const common = major.common || major.upower_common || {}
-  const blocked = extractBlockedInfo(major.blocked)
-  const additional = dynamic.additional || {}
-  const additionalCard = additional.common
-    || additional.vote
-    || additional.reserve
-    || additional.ugc
-    || additional.goods
-    || additional.match
-    || additional.upower_lottery
-    || {}
-  const liveArea = pickText(live?.area_name, live?.desc_first)
-  const livePopularity = live?.online
-    ? t('moments.popularity', { count: formatCount(Number(live.online)) })
-    : pickText(live?.desc_second)
-
-  const chargeBadge = pickText(iconBadge.text, isChargeExclusive ? t('moments.charging_exclusive') : '')
-  const chargeCover = httpsUrl(iconBadge.render_img || iconBadge.icon || blocked?.cover || '')
-  const chargeHint = pickText(
-    blocked?.hint,
-    isChargeExclusive ? t('moments.charging_unlock_hint') : '',
-  )
-
-  // 图文/纯文字（itemOpusStyle）正文：major.opus.summary.text
-  // 旧结构可能在 module_dynamic.desc.text；视频/专栏等再回落到各自 desc
-  // 视频动态的 module_dynamic.desc 是简介副本，归入继承来源，避免被当成本人正文
-  const isVideoMajor = Boolean(major.archive || major.ugc_season || major.pgc)
-  const selfText = pickText(
-    opus.summary?.text,
-    typeof opus.summary === 'string' ? opus.summary : '',
-    isVideoMajor ? '' : normalizeDescText(dynamic.desc),
-    common.desc,
-  )
-  const inheritedText = pickText(
-    isVideoMajor ? normalizeDescText(dynamic.desc) : '',
-    archive.desc,
-    article.desc,
-  )
-  let text = pickText(selfText, inheritedText)
-  /** 简介继承自视频/专栏元数据时标记，卡片内做弱化展示 */
-  const descInherited = !selfText && Boolean(inheritedText)
-  const richText = extractRichTextSegments(
-    String(item.id_str || item.id || ''),
-    opus.summary?.rich_text_nodes,
-    dynamic.desc?.rich_text_nodes,
-  )
-
-  // 充电未解锁：列表往往无 desc/major，用提示文案顶上
-  if (!text && isChargeExclusive)
-    text = chargeHint || t('moments.charging_exclusive_post')
-
-  const isVoteAdditional = additional.type === 'ADDITIONAL_TYPE_VOTE'
-  let additionalView = additional.type
-    ? {
-        title: pickText(additionalCard.head_text, additionalCard.title, additionalCard.desc?.text),
-        desc: pickText(
-          typeof additionalCard.desc1 === 'string' ? additionalCard.desc1 : additionalCard.desc1?.text,
-          typeof additionalCard.desc2 === 'string' ? additionalCard.desc2 : additionalCard.desc2?.text,
-          additionalCard.desc,
-        ),
-        cover: httpsUrl(additionalCard.cover || additionalCard.icon || ''),
-        action: getAdditionalActionText(
-          additionalCard.button,
-          additional.type === 'ADDITIONAL_TYPE_RESERVE',
-        ),
-        url: isVoteAdditional
-          ? ''
-          : httpsUrl(additionalCard.jump_url || additionalCard.button?.jump_url || ''),
-        isUpRecommendation: additional.type === 'ADDITIONAL_TYPE_UP_RCMD'
-          || pickText(additionalCard.head_text, additionalCard.title) === 'UP主的推荐',
-        isVideoReservation: additional.type === 'ADDITIONAL_TYPE_RESERVE'
-          && Number(additionalCard.button?.type) === 1,
-        isLiveReservation: additional.type === 'ADDITIONAL_TYPE_RESERVE'
-          && Number(additionalCard.button?.type) === 2,
-        isVote: isVoteAdditional,
-        voteId: isVoteAdditional ? String(additionalCard.vote_id || '') : '',
-        voteEndTime: isVoteAdditional ? Number(additionalCard.end_time) || 0 : 0,
-        reservationId: additional.type === 'ADDITIONAL_TYPE_RESERVE'
-          ? String(additionalCard.rid || '')
-          : '',
-        reservationTotal: Number(additionalCard.reserve_total || 0),
-        isReserved: additional.type === 'ADDITIONAL_TYPE_RESERVE'
-          && Number(additionalCard.button?.status) === 2,
-      }
-    : undefined
-
-  // 投票：desc 补充参与状态（接口 desc 通常为「N人参与」）
-  if (isVoteAdditional && additionalView) {
-    const voteEnded = additionalView.voteEndTime! > 0
-      && Date.now() / 1000 > additionalView.voteEndTime!
-    additionalView.desc = [additionalView.desc, voteEnded ? t('moments.vote_ended') : t('moments.vote_ongoing')]
-      .filter(Boolean)
-      .join(' · ')
-  }
-
-  // 未解锁充电：构造充电卡片附加区（列表没有 additional 时）
-  if (!additionalView && isChargeExclusive && (blocked?.buttonUrl || chargeBadge)) {
-    additionalView = {
-      title: chargeBadge || t('moments.charging_exclusive'),
-      desc: chargeHint,
-      // 充电档位区不展示小图标
-      cover: '',
-      action: blocked?.buttonText || t('moments.go_charge'),
-      url: blocked?.buttonUrl || '',
-      isUpRecommendation: false,
-      isVideoReservation: false,
-      isLiveReservation: false,
-      isVote: false,
-      voteId: '',
-      voteEndTime: 0,
-      reservationId: '',
-      reservationTotal: 0,
-      isReserved: false,
-    }
-  }
-
-  const isUgcSeason = item.type === 'DYNAMIC_TYPE_UGC_SEASON'
-    || major?.type === 'MAJOR_TYPE_UGC_SEASON'
-    || Boolean(ugcSeason)
-  const isPgc = item.type === 'DYNAMIC_TYPE_PGC_UNION' || Boolean(major.pgc)
-  const isRegularVideo = !isUgcSeason && (
-    item.type === 'DYNAMIC_TYPE_AV'
-    || Boolean(major.archive)
-    || isPgc
-  )
-  // 图文：DRAW / 带图 opus，不含视频、合集、直播与专栏
-  const isArticleMajor = item.type === 'DYNAMIC_TYPE_ARTICLE'
-    || major?.type === 'MAJOR_TYPE_ARTICLE'
-    || Number(basic?.comment_type) === 12
-  const isDraw = !isRegularVideo && !isUgcSeason && !live && !isArticleMajor && (
-    item.type === 'DYNAMIC_TYPE_DRAW'
-    || major?.type === 'MAJOR_TYPE_DRAW'
-    || drawItems.length > 0
-    || opusImages.length > 0
-  )
-  const resolvedImageMetas: { url: string, width?: number, height?: number }[] = imageMetas.length
-    ? imageMetas
-    : (cover ? [{ url: cover }] : [])
-  const images = resolvedImageMetas
-    .map(item => httpsUrl(item.url))
-    .filter(Boolean)
-    .filter((url: string, index: number, list: string[]) => list.indexOf(url) === index)
-  const imageRatios = images.map((url) => {
-    const meta = resolvedImageMetas.find(item => httpsUrl(item.url) === url)
-    return getSafeImageRatio(Number(meta?.width || 0), Number(meta?.height || 0))
-  })
-  const firstImageRatio = imageRatios[0]
-  const isNineGrid = shouldUseMomentImageGrid(images, major?.type === 'MAJOR_TYPE_DRAW')
-
-  return {
-    title: pickText(live?.title, opus.title, archive.title, article.title, common.title),
-    text,
-    descInherited,
-    richText,
-    images,
-    imageRatios,
-    isNineGrid,
-    firstImageRatio,
-    isVideo: isRegularVideo || isUgcSeason,
-    isRegularVideo,
-    isUgcSeason,
-    isDraw,
-    isPgc,
-    isLive: Boolean(live),
-    isChargeExclusive,
-    chargeBadge,
-    chargeHint,
-    chargeCover,
-    roomId: live?.room_id ? Number(live.room_id) : undefined,
-    duration: archive.duration_text || '',
-    aid: archive.aid || undefined,
-    bvid: archive.bvid || undefined,
-    epid: major.pgc?.epid || undefined,
-    videoUrl: archive.jump_url ? httpsUrl(archive.jump_url.startsWith('//') ? `https:${archive.jump_url}` : archive.jump_url) : undefined,
-    videoPlay: pickText(archive.stat?.play),
-    videoDanmaku: pickText(archive.stat?.danmaku),
-    mediaMeta: live
-      ? liveArea
-      : (isChargeExclusive ? (chargeBadge || t('moments.charging_exclusive')) : (archive.duration_text || article.label || '')),
-    liveArea,
-    livePopularity,
-    additional: additionalView,
-  }
-}
-
-function resolveVideoUrl(moment: DisplayMoment) {
-  if (moment.videoUrl)
-    return moment.videoUrl
-  if (moment.bvid)
-    return `https://www.bilibili.com/video/${moment.bvid}`
-  if (moment.aid)
-    return `https://www.bilibili.com/video/av${moment.aid}`
-  return ''
-}
-
 function resolveLiveUrl(moment: DisplayMoment) {
-  if (!moment.roomId)
-    return ''
+  if (!moment.roomId) return ''
   return `https://live.bilibili.com/${moment.roomId}`
 }
 
 function resolveDetailUrl(moment: DisplayMoment) {
   if (moment.isLive) {
     const liveUrl = resolveLiveUrl(moment)
-    if (liveUrl)
-      return liveUrl
+    if (liveUrl) return liveUrl
   }
   if (moment.isVideo) {
-    const videoUrl = resolveVideoUrl(moment)
-    if (videoUrl)
-      return videoUrl
+    const videoUrl = getMomentVideoUrl(moment)
+    if (videoUrl) return videoUrl
   }
   // 转发、专栏：通过 query 告知 iframe 布局策略。
   // 转发（含转发图文）一律保持原站单栏并立即打开：
@@ -897,18 +887,17 @@ function resolveDetailUrl(moment: DisplayMoment) {
     const usePlainForward = moment.isForward
     try {
       const url = new URL(moment.url)
-      if (usePlainForward)
-        url.searchParams.set('bewly_opus_plain', '1')
-      if (moment.isArticle)
-        url.searchParams.set('bewly_opus_article', '1')
+      if (usePlainForward) url.searchParams.set('bewly_opus_plain', '1')
+      if (moment.isArticle) url.searchParams.set('bewly_opus_article', '1')
       return url.toString()
-    }
-    catch {
+    } catch {
       const join = moment.url.includes('?') ? '&' : '?'
       const params = [
         usePlainForward ? 'bewly_opus_plain=1' : '',
         moment.isArticle ? 'bewly_opus_article=1' : '',
-      ].filter(Boolean).join('&')
+      ]
+        .filter(Boolean)
+        .join('&')
       return params ? `${moment.url}${join}${params}` : moment.url
     }
   }
@@ -935,14 +924,12 @@ function focusDetailIframe(retryCount = 3) {
   nextTick(() => {
     requestAnimationFrame(() => {
       const iframe = detailIframeRef.value
-      if (!iframe || !selectedMoment.value || !detailFrameUrl.value)
-        return
+      if (!iframe || !selectedMoment.value || !detailFrameUrl.value) return
 
       iframe.focus({ preventScroll: true })
       try {
         iframe.contentWindow?.focus()
-      }
-      catch {
+      } catch {
         // 跨域 iframe 可能拒绝直接聚焦 window；此时保留 iframe 元素焦点。
       }
 
@@ -959,28 +946,7 @@ function isPlayerMoment(moment: DisplayMoment | null | undefined) {
   return Boolean(moment?.isVideo || moment?.isLive)
 }
 
-const DETAIL_WEB_FULLSCREEN_BTN_SELECTOR = '.bpx-player-ctrl-web, .bilibili-player-video-web-fullscreen, .squirtle-video-pagefullscreen'
-const DETAIL_FULLSCREEN_BTN_SELECTOR = '.bpx-player-ctrl-full, .bilibili-player-video-btn-fullscreen, .squirtle-video-fullscreen'
 let stopDetailPlayerModeWatch: (() => void) | null = null
-
-function getDocumentFullscreenElement(doc: Document) {
-  return doc.fullscreenElement
-    || (doc as Document & { webkitFullscreenElement?: Element | null }).webkitFullscreenElement
-    || null
-}
-
-function isEnteredControl(el: Element | null) {
-  return !!el?.classList.contains('bpx-state-entered')
-}
-
-function isIframePlayerImmersive(doc: Document) {
-  if (getDocumentFullscreenElement(doc))
-    return true
-  if (doc.querySelector('[data-screen="web"], [data-screen="full"]'))
-    return true
-  return isEnteredControl(doc.querySelector(DETAIL_WEB_FULLSCREEN_BTN_SELECTOR))
-    || isEnteredControl(doc.querySelector(DETAIL_FULLSCREEN_BTN_SELECTOR))
-}
 
 function setDetailPlayerImmersive(value: boolean) {
   detailPlayerImmersive.value = value
@@ -993,22 +959,9 @@ function syncDetailPlayerImmersiveFromIframe() {
     return
   }
 
-  if (getDocumentFullscreenElement(document) === iframe) {
-    setDetailPlayerImmersive(true)
-    return
-  }
-
-  try {
-    const doc = iframe.contentDocument
-    if (!doc) {
-      setDetailPlayerImmersive(false)
-      return
-    }
-    setDetailPlayerImmersive(isIframePlayerImmersive(doc))
-  }
-  catch {
-    // 跨域直播页无法读取播放器状态，保持现有按钮可见性
-  }
+  // 跨域直播页无法读取播放器状态，保持现有按钮可见性
+  const immersive = readIframePlayerImmersive(iframe)
+  if (immersive !== null) setDetailPlayerImmersive(immersive)
 }
 
 function clearDetailPlayerModeWatch() {
@@ -1023,134 +976,41 @@ function startDetailPlayerModeWatch(iframe: HTMLIFrameElement) {
     return
   }
 
-  let disposed = false
-  let listenersAttached = false
-  let retryTimer: ReturnType<typeof setInterval> | null = null
-  const observedTargets = new WeakSet<Element>()
-  const observer = new MutationObserver(() => {
-    if (!disposed)
-      syncDetailPlayerImmersiveFromIframe()
-  })
-
-  const onFullscreenChange = () => {
-    if (!disposed)
-      syncDetailPlayerImmersiveFromIframe()
-  }
-
-  const observeTarget = (el: Element | null) => {
-    if (!el || observedTargets.has(el))
-      return
-    observedTargets.add(el)
-    observer.observe(el, {
-      attributes: true,
-      attributeFilter: ['class', 'data-screen'],
-    })
-  }
-
-  const attach = () => {
-    if (disposed)
-      return true
-
-    try {
-      const win = iframe.contentWindow
-      const doc = iframe.contentDocument
-      if (!win || !doc)
-        return false
-
-      if (!listenersAttached) {
-        win.addEventListener('fullscreenchange', onFullscreenChange)
-        doc.addEventListener('fullscreenchange', onFullscreenChange)
-        win.addEventListener('webkitfullscreenchange', onFullscreenChange)
-        listenersAttached = true
-      }
-
-      observeTarget(doc.querySelector(DETAIL_WEB_FULLSCREEN_BTN_SELECTOR))
-      observeTarget(doc.querySelector(DETAIL_FULLSCREEN_BTN_SELECTOR))
-      observeTarget(doc.querySelector('.bpx-player-container, #bilibili-player, .bilibili-player, [data-screen]'))
-      syncDetailPlayerImmersiveFromIframe()
-      return Boolean(
-        doc.querySelector(DETAIL_WEB_FULLSCREEN_BTN_SELECTOR)
-        || doc.querySelector('.bpx-player-container, #bilibili-player, .bilibili-player'),
-      )
-    }
-    catch {
-      return true
-    }
-  }
-
-  document.addEventListener('fullscreenchange', onFullscreenChange)
-  document.addEventListener('webkitfullscreenchange', onFullscreenChange)
-
-  if (!attach()) {
-    let retries = 0
-    retryTimer = setInterval(() => {
-      retries++
-      if ((attach() || retries >= 40) && retryTimer) {
-        clearInterval(retryTimer)
-        retryTimer = null
-      }
-    }, 250)
-  }
-
-  stopDetailPlayerModeWatch = () => {
-    disposed = true
-    if (retryTimer) {
-      clearInterval(retryTimer)
-      retryTimer = null
-    }
-    observer.disconnect()
-    document.removeEventListener('fullscreenchange', onFullscreenChange)
-    document.removeEventListener('webkitfullscreenchange', onFullscreenChange)
-    try {
-      const win = iframe.contentWindow
-      const doc = iframe.contentDocument
-      win?.removeEventListener('fullscreenchange', onFullscreenChange)
-      doc?.removeEventListener('fullscreenchange', onFullscreenChange)
-      win?.removeEventListener('webkitfullscreenchange', onFullscreenChange)
-    }
-    catch {
-      // iframe 已卸载或跨域时忽略
-    }
-  }
+  stopDetailPlayerModeWatch = watchIframePlayerImmersive(
+    iframe,
+    syncDetailPlayerImmersiveFromIframe,
+  )
 }
 
 function getDimensionAspectRatio(dimension: any) {
   let width = Number(dimension?.width || 0)
   let height = Number(dimension?.height || 0)
   const rotation = Math.abs(Number(dimension?.rotate || 0)) % 180
-  if (rotation === 90)
-    [width, height] = [height, width]
+  if (rotation === 90) [width, height] = [height, width]
   return width > 0 && height > 0 ? width / height : undefined
 }
 
 /** 图文保留自己的布局；播放器内容可在 iframe 内滚动。弹窗尺寸只参考 16:9 视口预算，不固定 Dialog 比例。 */
-const isOpusDetailMoment = computed(() => Boolean(selectedMoment.value && !isPlayerMoment(selectedMoment.value)))
+const isOpusDetailMoment = computed(() =>
+  Boolean(selectedMoment.value && !isPlayerMoment(selectedMoment.value)),
+)
 
-/** 详情弹窗预留视口四边 32px 安全边距；极矮视口由外层 min() 保证不溢出。 */
-const PLAYER_DIALOG_WIDTH_SCALE = 0.92
-const DETAIL_VIEWPORT_GUTTER = 64
-const DETAIL_SAFE_WIDTH = `calc(100vw - ${DETAIL_VIEWPORT_GUTTER}px)`
-const DETAIL_REFERENCE_HEIGHT = 'min(88dvh, 49.5vw)'
-const DETAIL_SAFE_HEIGHT = `min(calc(100dvh - ${DETAIL_VIEWPORT_GUTTER}px), max(280px, ${DETAIL_REFERENCE_HEIGHT}))`
-const DETAIL_PLAYER_MAX_WIDTH = `min(92vw, calc(${PLAYER_DIALOG_WIDTH_SCALE * 100}dvh * 16 / 9), ${DETAIL_SAFE_WIDTH})`
 /** 图文弹窗信息区固定占页宽（小红书 note 详情）。 */
 const OPUS_DETAIL_COMMENT_PAGE_RATIO = 0.29
 /** 长图阈值：宽/高 ≤ 1/2 时按 1:2 定弹窗，图宽占满后纵向滚动 */
 const OPUS_DETAIL_LONG_IMAGE_RATIO = 0.5
 /** 图文弹窗最大宽 90vw；与视频宽度规则分离。 */
-const OPUS_DETAIL_MAX_WIDTH = `min(90vw, 100vw - ${DETAIL_VIEWPORT_GUTTER}px)`
+const OPUS_DETAIL_MAX_WIDTH = `min(90vw, 100vw - ${DIALOG_VIEWPORT_GUTTER}px)`
 /** 分栏图文基础宽度为两个 29vw 等宽列：左侧媒体、右侧信息。 */
 const OPUS_SPLIT_DETAIL_BASE_WIDTH = `${OPUS_DETAIL_COMMENT_PAGE_RATIO * 200}vw`
 /** 图文弹窗最大高：可用视口高度内取值，且高不大于宽（宽上限同 OPUS_DETAIL_MAX_WIDTH），避免竖屏下过度拉长 */
-const OPUS_DETAIL_MAX_HEIGHT = `min(100dvh - ${DETAIL_VIEWPORT_GUTTER}px, max(280px, 88dvh), ${OPUS_DETAIL_MAX_WIDTH})`
+const OPUS_DETAIL_MAX_HEIGHT = `min(100dvh - ${DIALOG_VIEWPORT_GUTTER}px, max(280px, 88dvh), ${OPUS_DETAIL_MAX_WIDTH})`
 /** 与 Bewly 宽屏模式的完整评论面板宽度一致，避免方形/竖屏视频收窄时挤压评论区。 */
 const VIDEO_DETAIL_COMMENT_WIDTH = 'clamp(480px, 32vw, 600px)'
 const selectedVideoAspectRatio = computed(() => {
   const moment = selectedMoment.value
-  if (!moment?.isVideo || moment.isLive || moment.isPgc)
-    return undefined
-  return (moment.bvid ? videoAspectRatios[moment.bvid] : undefined)
-    || coverRatios[moment.id]
+  if (!moment?.isVideo || moment.isLive || moment.isPgc) return undefined
+  return (moment.bvid ? videoAspectRatios[moment.bvid] : undefined) || coverRatios[moment.id]
 })
 const isSelectedSquareOrVerticalVideo = computed(() => {
   const ratio = selectedVideoAspectRatio.value
@@ -1159,17 +1019,14 @@ const isSelectedSquareOrVerticalVideo = computed(() => {
 
 /** 图文分栏详情（转发/专栏/纯文字除外） */
 function isOpusSplitDetailMoment(moment: DisplayMoment | null | undefined) {
-  if (!moment || isPlayerMoment(moment) || moment.isArticle || moment.isForward)
-    return false
+  if (!moment || isPlayerMoment(moment) || moment.isArticle || moment.isForward) return false
   return moment.images.length > 0
 }
 
 function getOpusDetailFirstImageRatio(moment: DisplayMoment | null | undefined) {
-  if (!moment)
-    return undefined
+  if (!moment) return undefined
   const fromMeta = moment.imageRatios?.[0]
-  if (isUsableImageRatio(fromMeta))
-    return fromMeta
+  if (isUsableImageRatio(fromMeta)) return fromMeta
   const fromCover = coverRatios[moment.id]
   return isUsableImageRatio(fromCover) ? fromCover : undefined
 }
@@ -1177,16 +1034,12 @@ function getOpusDetailFirstImageRatio(moment: DisplayMoment | null | undefined) 
 /** 分栏图文首图的布局比例：未知比例按 1:1，长图钳到 1:2 */
 function getOpusSplitLayoutRatio(moment: DisplayMoment | null | undefined) {
   const rawRatio = getOpusDetailFirstImageRatio(moment)
-  return Math.max(
-    isUsableImageRatio(rawRatio) ? rawRatio : 1,
-    OPUS_DETAIL_LONG_IMAGE_RATIO,
-  )
+  return Math.max(isUsableImageRatio(rawRatio) ? rawRatio : 1, OPUS_DETAIL_LONG_IMAGE_RATIO)
 }
 
 const detailDialogHeight = computed(() => {
   const moment = selectedMoment.value
-  if (!isOpusSplitDetailMoment(moment))
-    return DETAIL_SAFE_HEIGHT
+  if (!isOpusSplitDetailMoment(moment)) return DIALOG_SAFE_HEIGHT
   // 图文弹窗始终使用正常的视口高度预算。横图若无法同时铺满媒体区宽高，
   // 由 iframe 内的 contain 布局居中完整显示，并在上下保留媒体底色。
   return OPUS_DETAIL_MAX_HEIGHT
@@ -1194,18 +1047,20 @@ const detailDialogHeight = computed(() => {
 
 // 父页面打开前无法得知视频所属场景，弹窗未单独覆盖时按基础模式估算宽度。
 const isDetailVideoBewlyWidescreen = computed(() => {
-  return (resolveMomentsDialogPlayerModeOverride() ?? settings.value.defaultVideoPlayerMode) === 'bewlyWidescreen'
+  return (
+    (resolveVideoDialogPlayerModeOverride() ?? settings.value.defaultVideoPlayerMode) ===
+    'bewlyWidescreen'
+  )
 })
 
 const detailDialogWidth = computed(() => {
-  if (selectedMoment.value?.isLive)
-    return DETAIL_PLAYER_MAX_WIDTH
+  if (selectedMoment.value?.isLive) return PLAYER_DIALOG_MAX_WIDTH
   if (selectedMoment.value?.isVideo) {
     if (isSelectedSquareOrVerticalVideo.value && isDetailVideoBewlyWidescreen.value) {
       const ratio = Math.max(0.4, selectedVideoAspectRatio.value || 9 / 16)
-      return `min(max(960px, calc(${detailDialogHeight.value} * ${ratio} + ${VIDEO_DETAIL_COMMENT_WIDTH})), ${DETAIL_PLAYER_MAX_WIDTH})`
+      return `min(max(960px, calc(${detailDialogHeight.value} * ${ratio} + ${VIDEO_DETAIL_COMMENT_WIDTH})), ${PLAYER_DIALOG_MAX_WIDTH})`
     }
-    return DETAIL_PLAYER_MAX_WIDTH
+    return PLAYER_DIALOG_MAX_WIDTH
   }
   const moment = selectedMoment.value
   if (isOpusSplitDetailMoment(moment)) {
@@ -1215,14 +1070,12 @@ const detailDialogWidth = computed(() => {
     return `min(${OPUS_DETAIL_MAX_WIDTH}, max(${OPUS_SPLIT_DETAIL_BASE_WIDTH}, ${contentWidth}))`
   }
   // 纯文字 / 专栏 / 转发：参考小红书 note-container 1088px
-  return `min(1088px, ${DETAIL_SAFE_WIDTH})`
+  return `min(1088px, ${DIALOG_SAFE_WIDTH})`
 })
 
-const detailContentHeight = computed(() => {
-  return detailDialogHeight.value
-})
-
-const detailImageViewerUrl = computed(() => detailImageViewerUrls.value[detailImageViewerIndex.value] || '')
+const detailImageViewerUrl = computed(
+  () => detailImageViewerUrls.value[detailImageViewerIndex.value] || '',
+)
 const detailImageViewerTransform = computed(() => {
   return `translate3d(${detailImageViewerPanX.value}px, ${detailImageViewerPanY.value}px, 0) scale(${detailImageViewerScale.value}) rotate(${detailImageViewerRotation.value}deg)`
 })
@@ -1235,17 +1088,44 @@ function resetDetailImageViewerTransform() {
 }
 
 function setDetailImageViewerScale(scale: number) {
-  detailImageViewerScale.value = Math.min(4, Math.max(0.25, scale))
+  detailImageViewerScale.value = Math.max(0.25, scale)
   if (detailImageViewerScale.value <= 1) {
     detailImageViewerPanX.value = 0
     detailImageViewerPanY.value = 0
   }
 }
 
+function formatDetailImageViewerZoom() {
+  return `${Math.round(detailImageViewerScale.value * 100)}%`
+}
+
+// 百分比输入在回车或失焦时应用；无效输入还原，过小的值由 setDetailImageViewerScale 收到 25%
+function applyDetailImageViewerZoomInput(event: Event) {
+  const input = event.currentTarget
+  if (!(input instanceof HTMLInputElement)) return
+  const percent = Number.parseFloat(input.value.replace(/[%\s]/g, ''))
+  if (Number.isFinite(percent) && percent > 0) setDetailImageViewerScale(percent / 100)
+  input.value = formatDetailImageViewerZoom()
+}
+
+function handleDetailImageViewerZoomKeydown(event: KeyboardEvent) {
+  const input = event.currentTarget
+  if (!(input instanceof HTMLInputElement)) return
+  if (event.key === 'Enter') {
+    event.preventDefault()
+    applyDetailImageViewerZoomInput(event)
+    input.select()
+  } else if (event.key === 'Escape') {
+    event.preventDefault()
+    event.stopPropagation()
+    input.value = formatDetailImageViewerZoom()
+    detailImageViewerRef.value?.focus({ preventScroll: true })
+  }
+}
+
 function showDetailImageViewerImage(index: number) {
   const count = detailImageViewerUrls.value.length
-  if (!count)
-    return
+  if (!count) return
   detailImageViewerIndex.value = ((index % count) + count) % count
   resetDetailImageViewerTransform()
 }
@@ -1257,8 +1137,7 @@ function openDetailImageViewer(
   trigger: HTMLElement | null = null,
 ) {
   const { index, urls } = normalizeDetailImageViewerPayload(value, requestedIndex)
-  if (!urls.length)
-    return false
+  if (!urls.length) return false
 
   detailImageViewerUrls.value = urls
   detailImageViewerIndex.value = index
@@ -1271,18 +1150,19 @@ function openDetailImageViewer(
 }
 
 function closeDetailImageViewer() {
-  if (!detailImageViewerOpen.value)
-    return
+  if (!detailImageViewerOpen.value) return
 
   const source = detailImageViewerSource.value
   const trigger = detailImageViewerTrigger
   try {
-    source?.postMessage({
-      type: 'BEWLY_OPUS_IMAGE_VIEWER_CLOSE',
-      index: detailImageViewerIndex.value,
-    }, '*')
-  }
-  catch {
+    source?.postMessage(
+      {
+        type: 'BEWLY_OPUS_IMAGE_VIEWER_CLOSE',
+        index: detailImageViewerIndex.value,
+      },
+      '*',
+    )
+  } catch {
     // iframe 已销毁时忽略
   }
   detailImageViewerOpen.value = false
@@ -1296,21 +1176,18 @@ function closeDetailImageViewer() {
       detailIframeRef.value?.focus({ preventScroll: true })
       return
     }
-    if (trigger?.isConnected)
-      trigger.focus({ preventScroll: true })
+    if (trigger?.isConnected) trigger.focus({ preventScroll: true })
   })
 }
 
 function handleDetailImageViewerWheel(event: WheelEvent) {
   const delta = event.deltaY || event.deltaX
-  if (!delta)
-    return
+  if (!delta) return
   setDetailImageViewerScale(detailImageViewerScale.value * (delta < 0 ? 1.15 : 0.87))
 }
 
 function handleDetailImageViewerPointerDown(event: PointerEvent) {
-  if (detailImageViewerScale.value <= 1)
-    return
+  if (detailImageViewerScale.value <= 1) return
   event.preventDefault()
   detailImageViewerDragging.value = true
   detailImageViewerDragStartX = event.clientX
@@ -1321,61 +1198,53 @@ function handleDetailImageViewerPointerDown(event: PointerEvent) {
 }
 
 function handleDetailImageViewerPointerMove(event: PointerEvent) {
-  if (!detailImageViewerDragging.value)
-    return
-  detailImageViewerPanX.value = detailImageViewerDragOriginX + event.clientX - detailImageViewerDragStartX
-  detailImageViewerPanY.value = detailImageViewerDragOriginY + event.clientY - detailImageViewerDragStartY
+  if (!detailImageViewerDragging.value) return
+  detailImageViewerPanX.value =
+    detailImageViewerDragOriginX + event.clientX - detailImageViewerDragStartX
+  detailImageViewerPanY.value =
+    detailImageViewerDragOriginY + event.clientY - detailImageViewerDragStartY
 }
 
 function handleDetailImageViewerPointerEnd(event: PointerEvent) {
-  if (!detailImageViewerDragging.value)
-    return
+  if (!detailImageViewerDragging.value) return
   detailImageViewerDragging.value = false
   try {
     ;(event.currentTarget as HTMLElement).releasePointerCapture(event.pointerId)
-  }
-  catch {
+  } catch {
     // 指针已经释放时忽略
   }
 }
 
 function handleDetailImageViewerDoubleClick() {
-  if (detailImageViewerScale.value > 1)
-    resetDetailImageViewerTransform()
-  else
-    setDetailImageViewerScale(2)
+  if (detailImageViewerScale.value > 1) resetDetailImageViewerTransform()
+  else setDetailImageViewerScale(2)
 }
 
 function handleDetailImageViewerKeydown(event: KeyboardEvent) {
-  if (!detailImageViewerOpen.value)
-    return
+  // 输入缩放比例时不触发查看器快捷键
+  if (!detailImageViewerOpen.value || event.target instanceof HTMLInputElement) return
 
   if (event.key === 'Escape') {
     event.preventDefault()
     event.stopImmediatePropagation()
     closeDetailImageViewer()
-  }
-  else if (event.key === 'ArrowLeft') {
+  } else if (event.key === 'ArrowLeft') {
     event.preventDefault()
     event.stopImmediatePropagation()
     showDetailImageViewerImage(detailImageViewerIndex.value - 1)
-  }
-  else if (event.key === 'ArrowRight') {
+  } else if (event.key === 'ArrowRight') {
     event.preventDefault()
     event.stopImmediatePropagation()
     showDetailImageViewerImage(detailImageViewerIndex.value + 1)
-  }
-  else if (event.key === '+' || event.key === '=') {
+  } else if (event.key === '+' || event.key === '=') {
     event.preventDefault()
     event.stopImmediatePropagation()
     setDetailImageViewerScale(detailImageViewerScale.value + 0.25)
-  }
-  else if (event.key === '-' || event.key === '_') {
+  } else if (event.key === '-' || event.key === '_') {
     event.preventDefault()
     event.stopImmediatePropagation()
     setDetailImageViewerScale(detailImageViewerScale.value - 0.25)
-  }
-  else if (event.key === '0') {
+  } else if (event.key === '0') {
     event.preventDefault()
     event.stopImmediatePropagation()
     resetDetailImageViewerTransform()
@@ -1386,8 +1255,7 @@ type ResolvedMomentOpenMode = 'dialog' | 'currentTab' | 'newTab' | 'background'
 
 function resolveMomentOpenMode(moment: DisplayMoment): ResolvedMomentOpenMode {
   const videoCardOpenMode = settings.value.momentsVideoCardOpenMode
-  if (moment.isVideo && !moment.isPgc && videoCardOpenMode !== 'inherit')
-    return videoCardOpenMode
+  if (moment.isVideo && videoCardOpenMode !== 'inherit') return videoCardOpenMode
 
   return settings.value.momentsCardOpenMode
 }
@@ -1397,49 +1265,55 @@ function resolveLinkOpenMode(kind: MomentLinkKind): ResolvedMomentOpenMode {
     const videoMode = settings.value.momentsVideoCardOpenMode
     return videoMode === 'inherit' ? settings.value.momentsCardOpenMode : videoMode
   }
-  if (kind === 'moment')
-    return settings.value.momentsCardOpenMode
+  if (kind === 'moment') return settings.value.momentsCardOpenMode
 
   const mode = settings.value.momentsCardOpenMode
   return mode === 'dialog' ? 'newTab' : mode
 }
 
-function openMomentImagePreview(urls: string[], index: number, trigger: HTMLElement | null) {
-  openDetailImageViewer(urls, index, null, trigger)
+function openMomentExternally(
+  moment: DisplayMoment,
+  openMode: Exclude<ResolvedMomentOpenMode, 'dialog'>,
+) {
+  const url = resolveDetailUrl(moment) || moment.url
+  if (!url) return
+
+  clearMomentPreview()
+  if (openMode === 'background') void openLinkInBackground(url)
+  else if (openMode === 'currentTab') window.open(url, '_top')
+  else window.open(url, '_blank', 'noopener,noreferrer')
 }
 
-function openMomentExternally(moment: DisplayMoment, openMode: Exclude<ResolvedMomentOpenMode, 'dialog'>) {
-  const url = resolveDetailUrl(moment) || moment.url
-  if (!url)
-    return
-
-  hoveredMediaId.value = ''
-  cleanupLivePreviewPlayer()
-  if (previewUrls[moment.id])
-    delete previewUrls[moment.id]
-  if (openMode === 'background')
-    void openLinkInBackground(url)
-  else if (openMode === 'currentTab')
-    window.open(url, '_top')
-  else
-    window.open(url, '_blank', 'noopener,noreferrer')
+function syncDetailExternalUrl() {
+  let url = detailFrameUrl.value
+  try {
+    const currentUrl = detailIframeRef.value?.contentWindow?.location.href
+    if (currentUrl && /^https?:\/\//.test(currentUrl)) url = currentUrl
+  } catch {
+    // 跨域图文页无法读取地址，保留原始详情链接。
+  }
+  // 与 iframe 的 src 分开，更新外链时不能重新挂载播放器。
+  detailExternalUrl.value = url
+  return url
 }
 
 function openDetailFrameInNewTab() {
-  const url = detailFrameUrl.value
-  if (!url)
-    return
+  const url = syncDetailExternalUrl()
+  if (!url) return
 
   window.open(url, '_blank', 'noopener,noreferrer')
   closeMomentDetail()
 }
 
 function openMomentMedia(moment: DisplayMoment) {
-  if (moment.isVideo && !moment.isLive)
-    recordVideoVisit(moment)
+  if (moment.isVideo && !moment.isLive) recordVideoVisit(moment)
 
   const openMode = resolveMomentOpenMode(moment)
-  if (openMode !== 'dialog' || moment.isLive || window.innerWidth <= DETAIL_DIALOG_MIN_WIDTH) {
+  if (
+    openMode !== 'dialog' ||
+    moment.isLive ||
+    window.innerWidth <= VIDEO_DIALOG_MIN_VIEWPORT_WIDTH
+  ) {
     openMomentExternally(moment, openMode === 'dialog' ? 'newTab' : openMode)
     return
   }
@@ -1449,22 +1323,26 @@ function openMomentMedia(moment: DisplayMoment) {
 
 function openMomentDetail(moment: DisplayMoment, forceDialog = false) {
   // 明确查看动态正文；视频/直播封面不能作为图文相册参与详情分栏。
-  const detailMoment: DisplayMoment = moment.isVideo || moment.isLive
-    ? {
-        ...moment,
-        isVideo: false,
-        isRegularVideo: false,
-        isUgcSeason: false,
-        isPgc: false,
-        isLive: false,
-        isDraw: false,
-        images: [],
-        imageRatios: [],
-      }
-    : moment
+  const detailMoment: DisplayMoment =
+    moment.isVideo || moment.isLive
+      ? {
+          ...moment,
+          isVideo: false,
+          isRegularVideo: false,
+          isUgcSeason: false,
+          isPgc: false,
+          isLive: false,
+          isDraw: false,
+          images: [],
+          imageRatios: [],
+        }
+      : moment
 
   const openMode = forceDialog ? 'dialog' : settings.value.momentsCardOpenMode
-  if (openMode !== 'dialog' || (!forceDialog && window.innerWidth <= DETAIL_DIALOG_MIN_WIDTH)) {
+  if (
+    openMode !== 'dialog' ||
+    (!forceDialog && window.innerWidth <= VIDEO_DIALOG_MIN_VIEWPORT_WIDTH)
+  ) {
     openMomentExternally(detailMoment, openMode === 'dialog' ? 'newTab' : openMode)
     return
   }
@@ -1474,18 +1352,15 @@ function openMomentDetail(moment: DisplayMoment, forceDialog = false) {
 
 function openMomentDialog(moment: DisplayMoment) {
   // 若已有详情在开，先销毁旧 iframe，避免叠内存
-  if (selectedMoment.value || detailFrameUrl.value)
-    destroyDetailIframe()
+  if (selectedMoment.value || detailFrameUrl.value) destroyDetailIframe()
 
   selectedMoment.value = moment
   detailFrameUrl.value = resolveDetailUrl(moment)
+  detailExternalUrl.value = detailFrameUrl.value
   detailFrameLoaded.value = false
   setDetailPlayerImmersive(false)
   // 打开详情时释放悬停预览资源
-  if (previewUrls[hoveredMediaId.value])
-    delete previewUrls[hoveredMediaId.value]
-  hoveredMediaId.value = ''
-  cleanupLivePreviewPlayer()
+  clearMomentPreview()
   clearDetailLoadTimer()
   destroyDetailIframe()
   // 转发原页直接展示；图文等待布局 ready，超时后解除加载遮罩。
@@ -1498,12 +1373,10 @@ function openMomentDialog(moment: DisplayMoment) {
 /** 告知 opus iframe 真实视口宽：跨源时它读不到 window.top，信息列（视口宽 29%）需要以此为准 */
 function syncDetailFrameViewport() {
   const win = detailIframeRef.value?.contentWindow
-  if (!win || !detailFrameUrl.value)
-    return
+  if (!win || !detailFrameUrl.value) return
   try {
     win.postMessage({ type: 'BEWLY_OPUS_VIEWPORT', width: window.innerWidth }, '*')
-  }
-  catch {
+  } catch {
     // iframe 已销毁时忽略
   }
 }
@@ -1512,42 +1385,24 @@ function handleDetailIframeLoad(event: Event) {
   // 与抽屉一致：同域时去掉顶栏占位，并保证视频/直播页可滚动
   const iframe = event.target as HTMLIFrameElement | null
   if (
-    !iframe
-    || iframe !== detailIframeRef.value
-    || !selectedMoment.value
-    || !detailFrameUrl.value
+    !iframe ||
+    iframe !== detailIframeRef.value ||
+    !selectedMoment.value ||
+    !detailFrameUrl.value
   ) {
     return
   }
 
   clearDetailLoadTimer()
   syncDetailFrameViewport()
+  syncDetailExternalUrl()
 
-  const win = iframe?.contentWindow
-  if (win) {
-    try {
-      const doc = win.document
-      if (doc) {
-        doc.documentElement.classList.add('remove-top-bar-without-placeholder')
-        doc.documentElement.style.setProperty('overflow-x', 'hidden', 'important')
-        doc.documentElement.style.setProperty('overflow-y', 'auto', 'important')
-        if (doc.body) {
-          doc.body.style.setProperty('overflow-x', 'hidden', 'important')
-          doc.body.style.setProperty('overflow-y', 'auto', 'important')
-          doc.body.style.setProperty('height', 'auto', 'important')
-        }
-      }
-    }
-    catch {
-      // 跨域（如 live.bilibili.com）无法注入，依赖 iframe 默认滚动
-    }
-  }
+  prepareDialogIframeDocument(iframe)
 
   // 弹窗打开后把焦点移入 iframe，确保播放器、图集与 ESC 快捷键立即生效。
   focusDetailIframe()
 
-  if (iframe)
-    startDetailPlayerModeWatch(iframe)
+  if (iframe) startDetailPlayerModeWatch(iframe)
 
   // 视频/直播、转发（原页直接展示）：load 后立即显示，不做「整理动态」等待
   if (isPlayerMoment(selectedMoment.value) || selectedMoment.value?.isForward) {
@@ -1568,68 +1423,10 @@ function destroyDetailIframe() {
   setDetailPlayerImmersive(false)
 
   const iframe = detailIframeRef.value
-  if (!iframe)
-    return
+  if (!iframe) return
   // 先断开组件侧引用，about:blank 的迟到 load 事件不得重新注册观察器。
   detailIframeRef.value = null
-
-  // 通知同域 iframe 内部主动释放观察器/媒体
-  try {
-    iframe.contentWindow?.postMessage({ type: 'BEWLY_OPUS_DISPOSE' }, '*')
-  }
-  catch {
-    // ignore
-  }
-
-  // 同域时尽量停掉播放器并清空文档
-  try {
-    const win = iframe.contentWindow
-    const doc = win?.document
-    if (doc) {
-      doc.querySelectorAll('video, audio').forEach((el) => {
-        const media = el as HTMLMediaElement
-        try {
-          media.pause()
-          media.srcObject = null
-          media.removeAttribute('src')
-          media.querySelectorAll('source').forEach((source) => {
-            source.removeAttribute('src')
-            source.removeAttribute('srcset')
-          })
-          media.load()
-        }
-        catch {
-          // ignore
-        }
-      })
-
-      // 断开页面脚本与 DOM，促使浏览器回收
-      try {
-        doc.open()
-        doc.write('<!doctype html><title></title>')
-        doc.close()
-      }
-      catch {
-        // ignore
-      }
-    }
-  }
-  catch {
-    // 跨域（直播等）无法访问 contentDocument
-  }
-
-  try {
-    iframe.src = 'about:blank'
-  }
-  catch {
-    // ignore
-  }
-  try {
-    iframe.removeAttribute('src')
-  }
-  catch {
-    // ignore
-  }
+  disposeDialogIframe(iframe)
 }
 
 function closeMomentDetail() {
@@ -1643,214 +1440,61 @@ function closeMomentDetail() {
 
 function collectVideoPublicationTimes(items: DataItem[]) {
   return items.flatMap((item) => {
-    if (item.type === 'DYNAMIC_TYPE_FORWARD')
-      return []
+    if (item.type === 'DYNAMIC_TYPE_FORWARD') return []
 
     const author = item.modules?.module_author
     const major = item.modules?.module_dynamic?.major
     const archive = major?.archive || major?.ugc_season
     const time = Number(author?.pub_ts || 0) * 1000
-    if (!archive || time <= 0)
-      return []
+    if (!archive || time <= 0) return []
 
     const mids = new Set<number | string>()
-    if (author?.mid)
-      mids.add(author.mid)
+    const authorMid = resolveMomentAuthor(item).userMid
+    if (authorMid) mids.add(authorMid)
     if (Array.isArray(archive.coop_info)) {
       archive.coop_info.forEach((coop: any) => {
-        if (coop?.mid)
-          mids.add(coop.mid)
+        if (coop?.mid) mids.add(coop.mid)
       })
     }
 
-    return Array.from(mids, mid => ({ mid, time }))
+    return Array.from(mids, (mid) => ({ mid, time }))
   })
 }
 
 function mapMoment(item: DataItem): DisplayMoment {
-  const raw = item
-  const author = raw.modules?.module_author || {}
-  const dynamic = raw.modules?.module_dynamic || {}
-  const isForward = raw.type === 'DYNAMIC_TYPE_FORWARD' && Boolean(raw.orig)
-  const contentRaw = isForward && raw.orig ? raw.orig : raw
-  const content = getMomentContent(contentRaw)
-  // 转发内嵌视频：archive / 合集订阅 ugc_season 均可作为摘要来源
-  const forwardedMajor = isForward
-    ? contentRaw.modules?.module_dynamic?.major
-    : undefined
-  const forwardedArchive = forwardedMajor?.archive || forwardedMajor?.ugc_season
-  // 转发时作者侧也可能挂充电角标
-  const selfContent = isForward ? getMomentContent(raw) : content
-  const forwardedAuthor = contentRaw.modules?.module_author || {}
-  const id = raw.id_str || raw.id || `${author.mid}-${author.pub_ts}`
-  const origId = String(contentRaw.id_str || contentRaw.id || '')
-  const text = isForward
-    ? (normalizeDescText(dynamic.desc) || t('moments.forwarded_post'))
-    : content.text
-  const richText = isForward
-    ? extractRichTextSegments(String(id), dynamic.desc?.rich_text_nodes)
-    : content.richText
-  const additional = content.additional || selfContent.additional
-  const isChargeExclusive = content.isChargeExclusive || selfContent.isChargeExclusive
-  const commentInteraction = raw.modules?.module_interaction?.items?.find(
-    (interaction: any) => Number(interaction?.type) === 1,
-  )?.desc
-  const hotCommentText = normalizeDescText(commentInteraction)
-  const hotCommentRichText = extractRichTextSegments(String(id), commentInteraction?.rich_text_nodes)
-
-  if (content.firstImageRatio && !coverRatios[id])
-    coverRatios[id] = content.firstImageRatio
-
-  return {
-    id,
-    author: {
-      mid: String(author.mid || ''),
-      name: author.name || t('moments.bilibili_user'),
-      face: httpsUrl(author.face || ''),
-    },
-    publishedAt: Number(author.pub_ts || 0),
-    title: content.title,
-    text,
-    descInherited: !isForward && Boolean(content.descInherited),
-    richText,
-    // 转发卡片只展示原动态摘要，不能把原动态图片提升为外层卡片媒体。
-    images: isForward || (isChargeExclusive && !content.isVideo) ? [] : content.images,
-    imageRatios: isForward || (isChargeExclusive && !content.isVideo) ? [] : content.imageRatios,
-    isNineGrid: !isForward && !isChargeExclusive && content.isNineGrid,
-    time: author.pub_time || '',
-    likeCount: Number(raw.modules?.module_stat?.like?.count || 0),
-    isLiked: raw.modules?.module_stat?.like?.status === true
-      || Number(raw.modules?.module_stat?.like?.status) === 1,
-    isLikeDisabled: Boolean(
-      raw.modules?.module_stat?.like?.forbidden
-      || raw.modules?.module_stat?.like?.disabled,
-    ),
-    forwardCount: Number(raw.modules?.module_stat?.forward?.count || 0),
-    isForwardDisabled: Boolean(raw.modules?.module_stat?.forward?.forbidden),
-    commentCount: Number(raw.modules?.module_stat?.comment?.count || 0),
-    commentTarget: raw.basic?.comment_id_str && Number(raw.basic.comment_type) > 0
-      ? { oid: raw.basic.comment_id_str, type: Number(raw.basic.comment_type) }
-      : undefined,
-    hotComment: hotCommentText || hotCommentRichText.length
-      ? {
-          text: hotCommentText,
-          richText: hotCommentRichText,
-        }
-      : undefined,
-    url: `https://www.bilibili.com/opus/${id}`,
-    // 转发视频仍然是“转发动态”；原视频由卡片内的独立视频摘要展示。
-    isVideo: !isForward && content.isVideo,
-    isRegularVideo: !isForward && content.isRegularVideo,
-    isUgcSeason: !isForward && content.isUgcSeason,
-    isDraw: !isForward && content.isDraw,
-    isPgc: content.isPgc,
-    isLive: content.isLive,
-    isForward,
-    isArticle: raw.type === 'DYNAMIC_TYPE_ARTICLE'
-      || contentRaw.type === 'DYNAMIC_TYPE_ARTICLE'
-      || Number(raw.basic?.comment_type) === 12
-      || Number(contentRaw.basic?.comment_type) === 12
-      || raw.modules?.module_dynamic?.major?.type === 'MAJOR_TYPE_ARTICLE'
-      || contentRaw.modules?.module_dynamic?.major?.type === 'MAJOR_TYPE_ARTICLE',
-    isUpRecommendation: Boolean(additional?.isUpRecommendation),
-    isVideoReservation: Boolean(additional?.isVideoReservation),
-    isLiveReservation: Boolean(additional?.isLiveReservation),
-    isChargeExclusive,
-    chargeBadge: content.chargeBadge || selfContent.chargeBadge,
-    chargeHint: content.chargeHint || selfContent.chargeHint,
-    chargeCover: content.chargeCover || selfContent.chargeCover,
-    mediaMeta: isForward ? '' : content.mediaMeta,
-    liveArea: content.liveArea,
-    livePopularity: content.livePopularity,
-    roomId: content.roomId,
-    duration: content.duration,
-    videoPlay: content.videoPlay,
-    videoDanmaku: content.videoDanmaku,
-    aid: content.aid,
-    bvid: content.bvid,
-    videoUrl: content.videoUrl,
-    additional,
-    forward: isForward
-      ? {
-          author: forwardedAuthor.name || t('moments.original_author'),
-          authorMid: String(forwardedAuthor.mid || ''),
-          authorFace: httpsUrl(forwardedAuthor.face || ''),
-          authorAction: forwardedAuthor.pub_action || '',
-          title: content.title,
-          text: content.text,
-          richText: content.richText,
-          fallback: content.isChargeExclusive
-            ? (content.chargeBadge || t('moments.charging_exclusive_post'))
-            : content.isLive
-              ? t('moments.live_post')
-              : content.isVideo
-                ? t('moments.video_post')
-                : content.images.length
-                  ? t('moments.image_post')
-                  : content.text
-                    ? t('moments.text_post')
-                    : t('moments.original_post'),
-          id: origId,
-          url: origId ? `https://www.bilibili.com/opus/${origId}` : '',
-          isArticle: contentRaw.type === 'DYNAMIC_TYPE_ARTICLE'
-            || Number(contentRaw.basic?.comment_type) === 12
-            || contentRaw.modules?.module_dynamic?.major?.type === 'MAJOR_TYPE_ARTICLE',
-          // 转发动态的原图只放在嵌套卡片中，避免被提升成外层动态媒体。
-          images: !content.isVideo && !content.isLive && !content.isChargeExclusive
-            ? content.images
-            : [],
-          imageRatios: !content.isVideo && !content.isLive && !content.isChargeExclusive
-            ? content.imageRatios
-            : [],
-          isNineGrid: !content.isVideo && !content.isLive && !content.isChargeExclusive
-            ? content.isNineGrid
-            : false,
-          video: forwardedArchive
-            ? {
-                title: pickText(forwardedArchive.title, content.title),
-                desc: pickText(forwardedArchive.desc),
-                cover: httpsUrl(forwardedArchive.cover || content.images[0] || ''),
-                duration: pickText(forwardedArchive.duration_text, content.duration),
-                play: pickText(forwardedArchive.stat?.play, content.videoPlay),
-                danmaku: pickText(forwardedArchive.stat?.danmaku, content.videoDanmaku),
-                url: content.videoUrl
-                  || (content.bvid
-                    ? `https://www.bilibili.com/video/${content.bvid}`
-                    : content.aid
-                      ? `https://www.bilibili.com/video/av${content.aid}`
-                      : ''),
-                aid: content.aid,
-                bvid: content.bvid,
-              }
-            : undefined,
-        }
-      : undefined,
-  }
+  const { moment, firstImageRatio } = mapMomentItem(item)
+  if (firstImageRatio && !coverRatios[moment.id]) coverRatios[moment.id] = firstImageRatio
+  return moment
 }
 
 /** 横条视频卡高度：封面 44% 宽 16:9，与信息区（标题两行 + 简介两行 + 作者一行）取较大者。 */
 function estimateVideoCardStripHeight(contentWidth: number) {
   const coverWidth = Math.max(150, contentWidth * 0.44)
-  const coverHeight = Math.round(coverWidth * 9 / 16)
+  const coverHeight = Math.round((coverWidth * 9) / 16)
   const infoHeight = 136
   return Math.max(coverHeight, infoHeight) + 2 /* 描边 */
 }
 
 function estimateCardHeight(moment: DisplayMoment) {
-  const columnWidth = Math.max(
-    CARD_COMPACT_MIN_WIDTH,
-    gridCardWidth.value || CARD_MAX_WIDTH_BY_COLUMNS[gridColumnCount.value as 1 | 2],
-  )
-  const contentScale = Math.max(1, columnWidth / CARD_MAX_WIDTH_BY_COLUMNS[2])
+  const columnWidth = gridCardWidth.value
+  const contentScale = Math.max(1, columnWidth / defaultCardWidths[2])
   const scaledTextBodyExtra = Math.round(230 * (contentScale - 1))
   const interactionHeight = moment.hotComment ? 52 : 0
   const contentWidth = Math.max(1, columnWidth - 32)
   if (isCompactPlainTextMoment(moment)) {
     const charsPerLine = Math.max(12, Math.floor(contentWidth / 14))
-    const lineCount = Math.min(7, Math.max(1, (moment.text || '').split('\n').reduce(
-      (total, line) => total + Math.max(1, Math.ceil(Array.from(line).length / charsPerLine)),
-      0,
-    )))
+    const lineCount = Math.min(
+      7,
+      Math.max(
+        1,
+        (moment.text || '')
+          .split('\n')
+          .reduce(
+            (total, line) => total + Math.max(1, Math.ceil(Array.from(line).length / charsPerLine)),
+            0,
+          ),
+      ),
+    )
     const additionalHeight = moment.additional ? 68 : 0
     return 118 + lineCount * 21 + additionalHeight + interactionHeight
   }
@@ -1859,11 +1503,16 @@ function estimateCardHeight(moment: DisplayMoment) {
     // Forward galleries sit inside the bordered card with 12px side/bottom
     // insets; subtract the 16px main inset and the 2px card border as well.
     const galleryWidth = Math.max(1, columnWidth - 58)
-    const useForwardGrid = shouldUseMomentImageGrid(moment.forward.images, moment.forward.isNineGrid)
-    const useForwardGallery = !useForwardGrid && shouldUseMomentImageGallery(moment.forward.images, {
-      imageRatio: moment.forward.imageRatios?.[0] ?? coverRatios[moment.id],
-      imageRatios: moment.forward.imageRatios,
-    })
+    const useForwardGrid = shouldUseMomentImageGrid(
+      moment.forward.images,
+      moment.forward.isNineGrid,
+    )
+    const useForwardGallery =
+      !useForwardGrid &&
+      shouldUseMomentImageGallery(moment.forward.images, {
+        imageRatio: moment.forward.imageRatios?.[0] ?? coverRatios[moment.id],
+        imageRatios: moment.forward.imageRatios,
+      })
     const forwardGalleryWidth = useForwardGallery
       ? galleryWidth
       : Math.min(galleryWidth, LANDSCAPE_SINGLE_IMAGE_MAX_WIDTH)
@@ -1874,21 +1523,29 @@ function estimateCardHeight(moment: DisplayMoment) {
             forwardGalleryWidth,
             moment.forward.imageRatios?.[0] ? moment.forward.imageRatios : [coverRatios[moment.id]],
           )
-        : Math.round(forwardGalleryWidth / Math.max(1, moment.forward.imageRatios?.[0] || coverRatios[moment.id] || 1))
+        : Math.round(
+            forwardGalleryWidth /
+              Math.max(1, moment.forward.imageRatios?.[0] || coverRatios[moment.id] || 1),
+          )
     return 190 + introLines * 21 + galleryHeight + interactionHeight
   }
   if (moment.forward?.video) {
     const introLines = Math.min(7, Math.max(1, Math.ceil((moment.text || '').length / 28)))
-    return 126 + 12 + estimateVideoCardStripHeight(contentWidth) + introLines * 24 + (moment.additional ? 68 : 0) + interactionHeight
+    return (
+      126 +
+      12 +
+      estimateVideoCardStripHeight(contentWidth) +
+      introLines * 24 +
+      (moment.additional ? 68 : 0) +
+      interactionHeight
+    )
   }
   if (moment.isChargeExclusive && !moment.isVideo)
     return 230 + scaledTextBodyExtra + interactionHeight
   if (columnWidth < CARD_MIN_WIDTH) {
-    if (moment.isLive)
-      return Math.round(columnWidth * 9 / 16) + 210 + interactionHeight
+    if (moment.isLive) return Math.round((columnWidth * 9) / 16) + 210 + interactionHeight
   }
-  if (moment.isLive)
-    return Math.round(contentWidth * 9 / 16) + 190 + interactionHeight
+  if (moment.isLive) return Math.round((contentWidth * 9) / 16) + 190 + interactionHeight
   if (moment.isVideo) {
     // 官方式横条视频卡：左封面右信息，附言在条上方，继承简介固定两行
     const noteText = moment.descInherited ? '' : getCardPreviewText(moment)
@@ -1896,19 +1553,23 @@ function estimateCardHeight(moment: DisplayMoment) {
     const noteLines = noteText
       ? Math.min(7, Math.max(1, Math.ceil(Array.from(noteText).length / noteCharsPerLine)))
       : 0
-    return 126
-      + 12 /* 条与上方内容的间距 */
-      + estimateVideoCardStripHeight(contentWidth)
-      + noteLines * 24
-      + (moment.additional ? 68 : 0)
-      + interactionHeight
+    return (
+      126 +
+      12 /* 条与上方内容的间距 */ +
+      estimateVideoCardStripHeight(contentWidth) +
+      noteLines * 24 +
+      (moment.additional ? 68 : 0) +
+      interactionHeight
+    )
   }
   if (moment.images.length && !moment.isVideo && !moment.isLive) {
     const useGrid = shouldUseMomentImageGrid(moment.images, moment.isNineGrid)
-    const useGallery = !useGrid && shouldUseMomentImageGallery(moment.images, {
-      imageRatio: coverRatios[moment.id],
-      imageRatios: moment.imageRatios,
-    })
+    const useGallery =
+      !useGrid &&
+      shouldUseMomentImageGallery(moment.images, {
+        imageRatio: coverRatios[moment.id],
+        imageRatios: moment.imageRatios,
+      })
     const galleryWidth = useGallery
       ? contentWidth
       : Math.min(contentWidth, LANDSCAPE_SINGLE_IMAGE_MAX_WIDTH)
@@ -1926,296 +1587,182 @@ function estimateCardHeight(moment: DisplayMoment) {
 }
 
 function handleMomentFilterChange(filter: MomentFilter) {
-  if (activeMomentFilter.value === filter)
-    return
+  if (activeMomentFilter.value === filter) return
 
-  hoveredMediaId.value = ''
-  cleanupLivePreviewPlayer()
-  Object.keys(previewUrls).forEach(key => delete previewUrls[key])
-  visibleMomentIds.clear()
+  clearMomentPreview()
   activeMomentFilter.value = filter
-  if (filter !== 'all' && filter !== 'video')
-    activeMomentGroup.value = 'all'
   resetMomentsScroll()
   void loadMoments(true)
 }
 
-function handleMomentGroupChange(group: MomentGroup) {
-  if (
-    group === 'wanted'
-    && (
-      !settings.value.momentsEnableWantedFilter
-      || (activeMomentFilter.value !== 'all' && activeMomentFilter.value !== 'video')
-    )
-  ) {
-    return
-  }
-  if (activeMomentGroup.value === group && (group !== 'wanted' || !selectedHostMid.value))
-    return
-
-  prepareMomentListTransition()
-  if (group === 'wanted')
-    selectedHostMid.value = ''
-  activeMomentGroup.value = group
-  void loadMoments(true)
-}
-
-/** 打开设置并定位到「想看分组」，供想看列表为空时的引导按钮使用 */
-function openWantedUsersSettings() {
-  openSettings({
-    menu: 'BewlyPages',
-    secondaryPage: 'moments',
-    targetTitleKey: 'settings.group_moments_wanted_users',
-  })
-}
-
 function clearUpUpdateDot(mid: string) {
-  if (!mid)
-    return
-  const target = portalUpList.value.find(up => up.mid === mid)
-  if (target && target.has_update)
-    target.has_update = false
+  if (!mid) return
+  const target = portalUpList.value.find((up) => up.mid === mid)
+  if (target && target.has_update) target.has_update = false
 }
 
 function prepareMomentListTransition() {
-  hoveredMediaId.value = ''
-  cleanupLivePreviewPlayer()
-  Object.keys(previewUrls).forEach(key => delete previewUrls[key])
-  visibleMomentIds.clear()
+  clearMomentPreview()
   resetMomentsScroll()
 }
 
 /** 选择“全部动态”或某个经常访问的 UP 主；切换时 reset 列表与分页 */
 function handleUpFilterChange(mid = '') {
   const nextMid = mid ? String(mid) : ''
-  if (selectedHostMid.value === nextMid && activeMomentGroup.value === 'all')
-    return
+  if (selectedHostMid.value === nextMid && selectedGroupId.value === null) return
 
   prepareMomentListTransition()
   selectedHostMid.value = nextMid
-  activeMomentGroup.value = 'all'
-  if (nextMid)
-    clearUpUpdateDot(nextMid)
+  selectedGroupId.value = null
+  if (nextMid) clearUpUpdateDot(nextMid)
   void loadMoments(true)
 }
 
-function handleUpListWheel(event: WheelEvent) {
-  const scroller = event.currentTarget as HTMLElement | null
-  if (!scroller || scroller.scrollWidth <= scroller.clientWidth)
-    return
+/** 选择固定的关注分组；切换时 reset 列表与分页 */
+function handleGroupFilterChange(tagid: number) {
+  if (selectedGroupId.value === tagid && !selectedHostMid.value) return
 
-  // 将纵向滚轮转为横向滚动，贴近 B 站经常访问列表交互
-  if (Math.abs(event.deltaY) <= Math.abs(event.deltaX))
-    return
-
-  scroller.scrollLeft += event.deltaY
-  event.preventDefault()
-  updateUpListScrollState()
+  prepareMomentListTransition()
+  selectedHostMid.value = ''
+  selectedGroupId.value = tagid
+  void loadMoments(true)
 }
 
-function updateUpListScrollState() {
-  const scroller = upListScrollerRef.value
-  if (!scroller) {
-    canScrollUpListLeft.value = false
-    canScrollUpListRight.value = false
+type UpNavTargetKey = 'all' | `group:${number}` | `mid:${string}`
+interface UpNavTarget {
+  key: UpNavTargetKey
+  activate: () => void
+}
+
+/** 键盘左右切换跟随实际显示的导航顺序。 */
+const upNavTargets = computed<UpNavTarget[]>(() => {
+  const targets: UpNavTarget[] = [{ key: 'all', activate: () => handleUpFilterChange('') }]
+  for (const widget of navigationOrder.value) {
+    if (widget === 'groups') {
+      for (const group of visiblePinnedGroups.value)
+        targets.push({
+          key: `group:${group.tagid}`,
+          activate: () => handleGroupFilterChange(group.tagid),
+        })
+    } else {
+      const users = widget === 'frequent' ? visiblePortalUpList.value : momentsPinnedUsers.value
+      for (const user of users)
+        targets.push({ key: `mid:${user.mid}`, activate: () => handleUpFilterChange(user.mid) })
+    }
+  }
+  return targets
+})
+
+const activeUpNavKey = computed<UpNavTargetKey>(() => {
+  if (selectedHostMid.value) return `mid:${selectedHostMid.value}`
+  if (selectedGroupId.value !== null) return `group:${selectedGroupId.value}`
+  return 'all'
+})
+
+function isEditableFocusTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false
+  const { tagName } = target
+  return (
+    tagName === 'INPUT' ||
+    tagName === 'TEXTAREA' ||
+    tagName === 'SELECT' ||
+    target.isContentEditable
+  )
+}
+
+function findUpNavButton(key: UpNavTargetKey) {
+  let selector: string
+  if (key === 'all') selector = `[data-up-nav="${key}"]`
+  else if (key.startsWith('group:')) selector = `[data-up-nav-group="${CSS.escape(key.slice(6))}"]`
+  else selector = `[data-up-nav-mid="${CSS.escape(key.slice(4))}"]`
+  return pageRef.value?.querySelector<HTMLElement>(selector) ?? null
+}
+
+function revealUpNavTarget(key: UpNavTargetKey) {
+  nextTick(() => {
+    const button = findUpNavButton(key)
+    // 横排置顶区会自行展开，过渡期间滚动会裁切左侧头像。
+    if (!button || button.closest('.moments-up-list__pinned--collapsible')) return
+    button.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  })
+}
+
+/** 判断当前键盘焦点是否已在 UP 导航栏内（用户通过 Tab 进入后再按方向键的场景） */
+function isUpNavFocused(event: KeyboardEvent): boolean {
+  const target = event.composedPath()[0]
+  return (
+    target instanceof HTMLElement &&
+    Boolean(target.closest('[data-up-nav],[data-up-nav-group],[data-up-nav-mid]'))
+  )
+}
+
+function handleUpNavKeydown(event: KeyboardEvent) {
+  if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
+  // 带修饰键或已被其他处理器拦截时保留默认行为
+  if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return
+
+  // Shadow DOM 内事件目标会被重定向，composedPath 取真实焦点元素
+  if (isEditableFocusTarget(event.composedPath()[0] ?? null)) return
+
+  // 详情弹窗、抽奖弹窗、图片查看器、设置面板打开时不拦截
+  if (detailImageViewerOpen.value || selectedMoment.value || lotteryDialogUrl.value) {
     return
   }
 
-  const maxScrollLeft = scroller.scrollWidth - scroller.clientWidth
-  canScrollUpListLeft.value = scroller.scrollLeft > 1
-  canScrollUpListRight.value = maxScrollLeft > 1 && scroller.scrollLeft < maxScrollLeft - 1
-}
+  if (isLayoutEditing.value || settingsOverlayVisible.value || !navigationOrder.value.length) return
 
-function scrollUpListBy(direction: -1 | 1) {
-  const scroller = upListScrollerRef.value
-  if (!scroller)
-    return
+  const targets = upNavTargets.value
+  if (!targets.length) return
 
-  const distance = Math.max(Math.round(scroller.clientWidth * 0.65), 180)
-  scroller.scrollBy({ left: distance * direction, behavior: 'smooth' })
-}
+  const currentIndex = targets.findIndex((target) => target.key === activeUpNavKey.value)
+  const direction = event.key === 'ArrowRight' ? 1 : -1
+  const nextIndex =
+    currentIndex === -1
+      ? direction === 1
+        ? 0
+        : targets.length - 1
+      : (currentIndex + direction + targets.length) % targets.length
+  const nextTarget = targets[nextIndex]
+  if (!nextTarget || nextTarget.key === activeUpNavKey.value) return
 
-function setupUpListScrollerObserver() {
-  upListResizeObserver?.disconnect()
-  upListResizeObserver = undefined
-  const scroller = upListScrollerRef.value
-  if (!scroller)
-    return
-
-  upListResizeObserver = new ResizeObserver(() => {
-    updateUpListScrollState()
-  })
-  upListResizeObserver.observe(scroller)
-  updateUpListScrollState()
+  event.preventDefault()
+  const focusWithinNav = isUpNavFocused(event)
+  nextTarget.activate()
+  // 默认仅把目标带入视野，不主动 focus，避免方向键切换后冒出 :focus-visible 焦点框；
+  // 若用户本就通过 Tab 把焦点停在导航栏内，则保持焦点跟随（框已存在，不产生新框）
+  revealUpNavTarget(nextTarget.key)
+  if (focusWithinNav) {
+    nextTick(() => {
+      findUpNavButton(nextTarget.key)?.focus({ preventScroll: true })
+    })
+  }
 }
 
 function isFeedRequestCurrent(
   requestToken: number,
   requestType: MomentFilter,
-  requestGroup: MomentGroup,
   requestHostMid: string,
+  requestGroupId: number | null,
 ) {
-  return requestToken === feedRequestToken
-    && requestType === activeMomentFilter.value
-    && requestGroup === activeMomentGroup.value
-    && requestHostMid === selectedHostMid.value
-}
-
-function matchesMomentFilter(moment: DisplayMoment) {
-  if (activeMomentFilter.value === 'all')
-    return true
-  if (activeMomentFilter.value === 'video')
-    return moment.isVideo && !moment.isPgc
-  if (activeMomentFilter.value === 'pgc')
-    return moment.isPgc
-  return moment.isArticle
-}
-
-function getValidMomentsCache(filter: MomentFilter) {
-  const entry = momentsFeedCache.value[filter]
-  if (!entry)
-    return undefined
-  const usesCurrentVideoShape = entry.items.every(moment => (
-    typeof moment.videoPlay === 'string'
-    && typeof moment.videoDanmaku === 'string'
-    && !(moment.isForward && moment.isVideo)
-  ))
-  const usesCurrentVoteShape = entry.items.every(moment => (
-    !moment.additional?.isVote
-    || (Boolean(moment.additional.voteId) && !moment.additional.url)
-  ))
-  if (
-    usesCurrentVideoShape
-    && usesCurrentVoteShape
-    && Date.now() - entry.updatedAt < MOMENTS_CACHE_TTL_MS
-  ) {
-    return entry
-  }
-
-  const { [filter]: _expired, ...validEntries } = momentsFeedCache.value
-  momentsFeedCache.value = validEntries
-  return undefined
-}
-
-function mergeCachedMoments(primary: DisplayMoment[], secondary: DisplayMoment[]) {
-  const result: DisplayMoment[] = []
-  const ids = new Set<string>()
-  for (const moment of [...primary, ...secondary]) {
-    if (ids.has(moment.id))
-      continue
-    ids.add(moment.id)
-    result.push(moment)
-  }
-  return result
-}
-
-function saveMomentsCache(filter: MomentFilter, entry: MomentsFeedCacheEntry) {
-  // offset 对应当前段的末尾。裁掉头部才能保证恢复缓存后继续分页时不跳过动态。
-  const items = entry.items.slice(-MOMENTS_CACHE_MAX_ITEMS)
-  const continuationLimit = Math.max(0, MOMENTS_CACHE_MAX_ITEMS - items.length)
-  const continuation = entry.continuation && continuationLimit > 0
-    ? { ...entry.continuation, items: entry.continuation.items.slice(-continuationLimit) }
-    : undefined
-  momentsFeedCache.value = {
-    ...momentsFeedCache.value,
-    [filter]: {
-      ...entry,
-      items,
-      continuation,
-      updatedAt: Date.now(),
-    },
-  }
-}
-
-function cacheRegularMomentPage(
-  filter: MomentFilter,
-  pageItems: DisplayMoment[],
-  pageOffset: string,
-  pageUpdateBaseline: string,
-  pageHasMore: boolean,
-  reset: boolean,
-) {
-  if ((filter !== 'all' && filter !== 'video') || !pageItems.length)
-    return
-
-  const existing = getValidMomentsCache(filter)
-  if (!existing) {
-    saveMomentsCache(filter, {
-      items: pageItems,
-      offset: pageOffset,
-      updateBaseline: pageUpdateBaseline,
-      hasMore: pageHasMore,
-      updatedAt: Date.now(),
-    })
-    return
-  }
-
-  const existingIds = new Set(existing.items.map(moment => moment.id))
-  const overlapsCache = pageItems.some(moment => existingIds.has(moment.id))
-  // 顶部刷新若尚未追上旧缓存，保留旧段，后续按每批 100 条继续寻找衔接点。
-  if (reset && !overlapsCache) {
-    saveMomentsCache(filter, {
-      items: pageItems,
-      offset: pageOffset,
-      updateBaseline: pageUpdateBaseline,
-      hasMore: pageHasMore,
-      updatedAt: Date.now(),
-      continuation: {
-        items: existing.items,
-        offset: existing.offset,
-        updateBaseline: existing.updateBaseline,
-        hasMore: existing.hasMore,
-      },
-    })
-    return
-  }
-
-  const continuationIds = new Set(existing.continuation?.items.map(moment => moment.id) || [])
-  const reachesContinuation = pageItems.some(moment => continuationIds.has(moment.id))
-  if (reachesContinuation && existing.continuation) {
-    saveMomentsCache(filter, {
-      items: mergeCachedMoments(existing.items, mergeCachedMoments(pageItems, existing.continuation.items))
-        .sort((a, b) => b.publishedAt - a.publishedAt),
-      offset: existing.continuation.offset,
-      updateBaseline: existing.continuation.updateBaseline,
-      hasMore: existing.continuation.hasMore,
-      updatedAt: Date.now(),
-    })
-    return
-  }
-
-  const existingOldest = Math.min(...existing.items.map(moment => moment.publishedAt || Infinity))
-  const pageOldest = Math.min(...pageItems.map(moment => moment.publishedAt || Infinity))
-  const extendsCachedTail = pageOldest < existingOldest
-  const items = mergeCachedMoments(
-    reset ? pageItems : existing.items,
-    reset ? existing.items : pageItems,
+  return (
+    requestToken === feedRequestToken &&
+    requestType === activeMomentFilter.value &&
+    requestHostMid === selectedHostMid.value &&
+    requestGroupId === selectedGroupId.value
   )
-    .sort((a, b) => b.publishedAt - a.publishedAt)
-  saveMomentsCache(filter, {
-    items,
-    offset: extendsCachedTail ? pageOffset : existing.offset,
-    updateBaseline: extendsCachedTail ? pageUpdateBaseline : existing.updateBaseline,
-    hasMore: extendsCachedTail ? pageHasMore : existing.hasMore,
-    updatedAt: Date.now(),
-    continuation: existing.continuation,
-  })
 }
 
-function loadMoreWantedMoments() {
+function loadMoreMoments() {
   void loadMoments(false, 0, true)
 }
 
-function loadMoreFilteredMoments() {
-  void loadMoments(false, 0, true)
-}
+const blockedMomentKeywords = computed(() =>
+  parseMomentKeywords(settings.value.momentsBlockedKeywords),
+)
 
-const blockedMomentKeywords = computed(() => Array.from(new Set(
-  settings.value.momentsBlockedKeywords
-    .split(/[\n,，;；]+/)
-    .map(keyword => keyword.trim().toLowerCase())
-    .filter(Boolean),
-)))
+const blockedMomentUserMids = computed(
+  () => new Set(normalizeMomentsBlockedUsers(settings.value.momentsBlockedUsers).map((u) => u.mid)),
+)
 
 function matchesBlockedMomentKeyword(moment: DisplayMoment) {
   if (!settings.value.momentsEnableKeywordFilter || !blockedMomentKeywords.value.length)
@@ -2225,7 +1772,7 @@ function matchesBlockedMomentKeyword(moment: DisplayMoment) {
     moment.author.name,
     moment.title,
     moment.text,
-    ...moment.richText.map(segment => segment.text),
+    ...moment.richText.map((segment) => segment.text),
     moment.additional?.title,
     moment.additional?.desc,
     moment.forward?.author,
@@ -2236,23 +1783,26 @@ function matchesBlockedMomentKeyword(moment: DisplayMoment) {
     .join('\n')
     .toLowerCase()
 
-  return blockedMomentKeywords.value.some(keyword => searchableText.includes(keyword))
+  return blockedMomentKeywords.value.some((keyword) => searchableText.includes(keyword))
 }
 
-/** 想看分组和任一动态过滤都只允许通过按钮继续分页。 */
-function hasActiveMomentFilters() {
-  return settings.value.momentsFilterUpRecommendation
-    || settings.value.momentsHideChargeExclusive
-    || settings.value.momentsHideVideoReservation
-    || settings.value.momentsHideLiveReservation
-    || settings.value.momentsHideLiveDynamics
-    || settings.value.momentsHideVideoDynamics
-    || settings.value.momentsHideDrawDynamics
-    || settings.value.momentsHideUgcSeasonDynamics
-    || settings.value.momentsHideForwardDynamics
-    || settings.value.momentsHidePgcDynamics
-    || settings.value.momentsHideArticleDynamics
-    || (settings.value.momentsEnableKeywordFilter && blockedMomentKeywords.value.length > 0)
+/** 任一动态过滤开启时都只允许通过按钮继续分页。 */
+function hasActiveMomentFilters(hostMid = selectedHostMid.value) {
+  return (
+    settings.value.momentsFilterUpRecommendation ||
+    settings.value.momentsHideChargeExclusive ||
+    settings.value.momentsHideVideoReservation ||
+    settings.value.momentsHideLiveReservation ||
+    settings.value.momentsHideLiveDynamics ||
+    settings.value.momentsHideVideoDynamics ||
+    settings.value.momentsHideDrawDynamics ||
+    settings.value.momentsHideUgcSeasonDynamics ||
+    settings.value.momentsHideForwardDynamics ||
+    settings.value.momentsHidePgcDynamics ||
+    settings.value.momentsHideArticleDynamics ||
+    (settings.value.momentsEnableKeywordFilter && blockedMomentKeywords.value.length > 0) ||
+    (!hostMid && blockedMomentUserMids.value.size > 0)
+  )
 }
 
 /** 过滤后保留率不超过该值、且累计扫描达到该条数时，才改为按钮分页 */
@@ -2262,35 +1812,27 @@ const filterScanRawCount = ref(0)
 const filterScanKeptCount = ref(0)
 
 function requiresManualMomentPaging() {
-  if (filterScanRawCount.value < FILTER_MANUAL_PAGING_MIN_RAW)
-    return false
+  if (groupLoadMorePaused.value) return true
+  if (filterScanRawCount.value < FILTER_MANUAL_PAGING_MIN_RAW) return false
   return filterScanKeptCount.value / filterScanRawCount.value <= FILTER_MANUAL_PAGING_KEEP_RATIO
 }
 
-function passesMomentSettings(moment: DisplayMoment) {
-  if (matchesBlockedMomentKeyword(moment))
+function passesMomentSettings(moment: DisplayMoment, hostMid = selectedHostMid.value) {
+  if (!hostMid && moment.author.mid && blockedMomentUserMids.value.has(moment.author.mid))
     return false
-  if (settings.value.momentsFilterUpRecommendation && moment.isUpRecommendation)
-    return false
-  if (settings.value.momentsHideChargeExclusive && moment.isChargeExclusive)
-    return false
-  if (settings.value.momentsHideVideoReservation && moment.isVideoReservation)
-    return false
-  if (settings.value.momentsHideLiveReservation && moment.isLiveReservation)
-    return false
-  if (settings.value.momentsHideLiveDynamics && moment.isLive)
-    return false
+  if (matchesBlockedMomentKeyword(moment)) return false
+  if (settings.value.momentsFilterUpRecommendation && moment.isUpRecommendation) return false
+  if (settings.value.momentsHideChargeExclusive && moment.isChargeExclusive) return false
+  if (settings.value.momentsHideVideoReservation && moment.isVideoReservation) return false
+  if (settings.value.momentsHideLiveReservation && moment.isLiveReservation) return false
+  if (settings.value.momentsHideLiveDynamics && moment.isLive) return false
   // 番剧单独过滤；视频过滤不含 PGC
   if (settings.value.momentsHideVideoDynamics && moment.isRegularVideo && !moment.isPgc)
     return false
-  if (settings.value.momentsHideDrawDynamics && moment.isDraw)
-    return false
-  if (settings.value.momentsHideUgcSeasonDynamics && moment.isUgcSeason)
-    return false
-  if (settings.value.momentsHideForwardDynamics && moment.isForward)
-    return false
-  if (settings.value.momentsHidePgcDynamics && moment.isPgc && !moment.isForward)
-    return false
+  if (settings.value.momentsHideDrawDynamics && moment.isDraw) return false
+  if (settings.value.momentsHideUgcSeasonDynamics && moment.isUgcSeason) return false
+  if (settings.value.momentsHideForwardDynamics && moment.isForward) return false
+  if (settings.value.momentsHidePgcDynamics && moment.isPgc && !moment.isForward) return false
   if (settings.value.momentsHideArticleDynamics && moment.isArticle && !moment.isForward)
     return false
   return true
@@ -2301,11 +1843,21 @@ function getCardHeight(moment: DisplayMoment) {
 }
 
 function getColumnStackHeight(column: DisplayMoment[]) {
-  if (!column.length)
-    return 0
+  if (!column.length) return 0
   return column.reduce((sum, moment, index) => {
-    return sum + getCardHeight(moment) + (index > 0 ? GRID_GAP : 0)
+    return sum + getCardHeight(moment) + (index > 0 ? MOMENTS_LAYOUT_GAP : 0)
   }, 0)
+}
+
+function getColumnHeadOffset(columnIndex: number) {
+  return columnHeadOffsets[columnIndex] || 0
+}
+
+/** 列底部在网格内的位置，包含顶部已回收区域 */
+function getColumnBottom(column: DisplayMoment[], columnIndex: number) {
+  const headOffset = getColumnHeadOffset(columnIndex)
+  if (!column.length) return Math.max(0, headOffset - MOMENTS_LAYOUT_GAP)
+  return headOffset + getColumnStackHeight(column)
 }
 
 function findShortestColumnIndex(columns: DisplayMoment[][], heights?: number[]) {
@@ -2326,45 +1878,47 @@ function findShortestColumnIndex(columns: DisplayMoment[][], heights?: number[])
  * 仅从每列靠后的卡片中选择，并且只有能明确缩小列高差时才移动。
  */
 function balanceColumnBottoms(columns: DisplayMoment[][]) {
-  const next = columns.map(column => [...column])
-  if (next.length < 2)
-    return { columns: next, changed: false }
+  const next = columns.map((column) => [...column])
+  if (next.length < 2) return { columns: next, changed: false }
 
   const sourceOrder = new Map(moments.value.map((moment, index) => [moment.id, index]))
   let changed = false
   const maxMoves = Math.min(moments.value.length, 24)
 
   for (let moveCount = 0; moveCount < maxMoves; moveCount++) {
-    const heights = next.map(column => getColumnStackHeight(column))
+    const heights = next.map((column, columnIndex) => getColumnBottom(column, columnIndex))
     const currentSpread = Math.max(...heights) - Math.min(...heights)
-    let bestMove: { sourceIndex: number, targetIndex: number, itemIndex: number, spread: number } | null = null
+    let bestMove: {
+      sourceIndex: number
+      targetIndex: number
+      itemIndex: number
+      spread: number
+    } | null = null
 
     next.forEach((source, sourceIndex) => {
-      if (source.length <= 1)
-        return
+      if (source.length <= 1) return
 
-      // 只调整列尾附近的卡片，避免破坏上方已经阅读过的瀑布流
+      // 只调整列尾附近的卡片，避免破坏上方已经阅读过的瀑布流；不移动已展开评论/转发面板的卡片。
       const firstCandidateIndex = Math.max(0, source.length - 4)
       for (let itemIndex = firstCandidateIndex; itemIndex < source.length; itemIndex++) {
+        if (expandedPanelMomentIds.has(source[itemIndex].id)) continue
         const itemHeight = getCardHeight(source[itemIndex])
         next.forEach((target, targetIndex) => {
-          if (targetIndex === sourceIndex)
-            return
+          if (targetIndex === sourceIndex) return
 
           const candidateHeights = [...heights]
-          candidateHeights[sourceIndex] -= itemHeight + GRID_GAP
-          candidateHeights[targetIndex] += itemHeight + (target.length ? GRID_GAP : 0)
+          candidateHeights[sourceIndex] -= itemHeight + MOMENTS_LAYOUT_GAP
+          candidateHeights[targetIndex] +=
+            itemHeight + (heights[targetIndex] > 0 ? MOMENTS_LAYOUT_GAP : 0)
           const spread = Math.max(...candidateHeights) - Math.min(...candidateHeights)
-          if (spread >= currentSpread - 4 || (bestMove && spread >= bestMove.spread))
-            return
+          if (spread >= currentSpread - 4 || (bestMove && spread >= bestMove.spread)) return
 
           bestMove = { sourceIndex, targetIndex, itemIndex, spread }
         })
       }
     })
 
-    if (!bestMove)
-      break
+    if (!bestMove) break
 
     const { sourceIndex, targetIndex, itemIndex } = bestMove
     const [moved] = next[sourceIndex].splice(itemIndex, 1)
@@ -2385,146 +1939,379 @@ function redistributeColumns() {
   moments.value.forEach((item) => {
     const columnIndex = findShortestColumnIndex(next, heights)
     next[columnIndex].push(item)
-    heights[columnIndex] += (heights[columnIndex] > 0 ? GRID_GAP : 0) + getCardHeight(item)
+    heights[columnIndex] +=
+      (heights[columnIndex] > 0 ? MOMENTS_LAYOUT_GAP : 0) + getCardHeight(item)
   })
 
+  // 整体重排从网格顶部开始，已回收区域不再保留
+  columnHeadOffsets = []
   momentColumns.value = balanceColumnBottoms(next).columns
-  rebuildColumnMetrics()
-  updateVirtualColumns()
+}
+
+let gridLayoutSyncRaf: number | undefined
+let gridMetricsInvalidated = false
+
+/** 同一帧只读一次最终配置，设置变化要求的索引重建不会被后到的尺寸通知覆盖。 */
+function scheduleGridLayoutSync() {
+  if (isMomentsDisposed || gridLayoutSyncRaf !== undefined) return
+  gridLayoutSyncRaf = requestAnimationFrame(syncGridLayout)
 }
 
 /** 列宽是上限。设置要求显示左右栏时，先给侧栏留位，再把卡片从上限往下缩。 */
-function updateGridColumnCount() {
-  const layoutWidth = layoutRef.value?.clientWidth || Math.max(CARD_MAX_WIDTH_BY_COLUMNS[1], window.innerWidth - 220)
-  const preferredColumns = Math.min(2, Math.max(1, Number(settings.value.momentsGridColumns) === 1 ? 1 : 2))
-  const wantLeft = settings.value.momentsSidebarShowUserCard
-    || settings.value.momentsSidebarShowPublish
-    || settings.value.momentsSidebarShowLive
-  const wantRight = settings.value.momentsSidebarShowHotSearch
-
-  function tryLayout(cols: number, left: boolean, right: boolean) {
-    const reserve = (left ? SIDEBAR_WIDTH + LAYOUT_GAP : 0) + (right ? SIDEBAR_WIDTH + LAYOUT_GAP : 0)
-    const budget = layoutWidth - reserve
-    if (budget < CARD_COMPACT_MIN_WIDTH)
-      return null
-    const availableCardWidth = Math.floor((budget - GRID_GAP * (cols - 1)) / cols)
-    if (availableCardWidth < CARD_COMPACT_MIN_WIDTH)
-      return null
-    const cardMaxWidth = CARD_MAX_WIDTH_BY_COLUMNS[cols as 1 | 2]
-    return {
-      cols,
-      cardWidth: Math.min(cardMaxWidth, availableCardWidth),
-      left,
-      right,
-    }
-  }
-
-  let result = tryLayout(preferredColumns, wantLeft, wantRight)
-  if (!result) {
-    for (let cols = preferredColumns - 1; cols >= 1 && !result; cols--)
-      result = tryLayout(cols, wantLeft, wantRight)
-  }
-  if (!result && wantRight) {
-    for (let cols = preferredColumns; cols >= 1 && !result; cols--)
-      result = tryLayout(cols, wantLeft, false)
-  }
-  if (!result && wantLeft) {
-    for (let cols = preferredColumns; cols >= 1 && !result; cols--)
-      result = tryLayout(cols, false, false)
-  }
-  if (!result) {
-    for (let cols = preferredColumns; cols >= 1 && !result; cols--)
-      result = tryLayout(cols, false, false)
-  }
-
-  const nextCols = result?.cols ?? 1
-  const nextCardWidth = result?.cardWidth ?? CARD_COMPACT_MIN_WIDTH
-  showMomentsSidebar.value = Boolean(result?.left)
-  showMomentsRightbar.value = Boolean(result?.right)
+function syncGridLayout() {
+  gridLayoutSyncRaf = undefined
+  if (isMomentsDisposed) return
+  const width = layoutRef.value?.clientWidth || window.innerWidth
+  const {
+    left,
+    right,
+    cols: nextCols,
+    cardWidth: nextCardWidth,
+  } = calculateMomentsGrid(
+    layout.value,
+    width,
+    settings.value.momentsGridColumns,
+    availableWidgets.value,
+  )
+  showMomentsSidebar.value = left
+  showMomentsRightbar.value = right
 
   const colsChanged = nextCols !== gridColumnCount.value
   const widthChanged = nextCardWidth !== gridCardWidth.value
   const needInitColumns = momentColumns.value.length !== nextCols
+  // 仅在实际卡宽改变时清除测量值，避免只调间距时丢失已挂载卡片的高度。
+  if (widthChanged) {
+    Object.keys(cardHeights).forEach((key) => delete cardHeights[key])
+    settledHeights.clear()
+  }
 
   gridColumnCount.value = nextCols
   gridCardWidth.value = nextCardWidth
 
-  if (colsChanged || needInitColumns) {
-    redistributeColumns()
-  }
-  else if (widthChanged) {
+  if (colsChanged || needInitColumns) redistributeColumns()
+  refreshLayoutGeometryCache()
+  if (gridMetricsInvalidated || colsChanged || needInitColumns || widthChanged) {
+    gridMetricsInvalidated = false
     rebuildColumnMetrics()
-    updateVirtualColumns()
   }
+  updateVirtualColumns()
+}
+
+/** 上次看到的位置：已加载动态中比最旧未读更旧的第一条 */
+const lastSeenMomentId = computed(() => {
+  const oldestUnreadId = unreadMomentIds.value.at(-1)
+  if (!oldestUnreadId) return ''
+  let lastSeenId = ''
+  for (const moment of moments.value) {
+    if (
+      isNewerDynamicId(oldestUnreadId, moment.id) &&
+      (!lastSeenId || isNewerDynamicId(moment.id, lastSeenId))
+    )
+      lastSeenId = moment.id
+  }
+  return lastSeenId
+})
+
+function canLocateLastSeen(filter: MomentFilter, hostMid: string, groupId: number | null) {
+  return !hostMid && groupId === null && (filter === 'all' || filter === 'video')
+}
+
+function jumpToLatestMoments() {
+  skipLastSeenOnce = true
+  pendingLastSeenIds = null
+  resetMomentsScroll()
+  void loadMoments(true)
+}
+
+/** 从顶部加载且分界点尚未加载出来时，提供跳到上次看到的位置的入口 */
+const canJumpToLastSeen = computed(
+  () =>
+    !hasNewerMoments.value &&
+    !hasTrimmedHead.value &&
+    unreadMomentIds.value.length > MOMENTS_LAST_SEEN_MIN_UNREAD &&
+    !lastSeenMomentId.value &&
+    canLocateLastSeen(activeMomentFilter.value, selectedHostMid.value, selectedGroupId.value),
+)
+
+/** 滚回已回收区域附近时提示较早的动态已释放 */
+const showTrimmedHeadNotice = computed(() => hasTrimmedHead.value && isNearTrimmedHead.value)
+
+/** 停留在默认最新列表时，复用顶栏动态更新信号判断是否有严格更新于当前顶部 ID 的新动态 */
+const showLiveNewMomentsNotice = computed(() => {
+  if (
+    isInitialLoading.value ||
+    hasNewerMoments.value ||
+    showTrimmedHeadNotice.value ||
+    moments.value.length === 0 ||
+    !newestLoadedMomentId.value ||
+    !canLocateLastSeen(activeMomentFilter.value, selectedHostMid.value, selectedGroupId.value)
+  ) {
+    return false
+  }
+  const currentAccountId = feedAccountId.value
+  if (
+    currentAccountId === undefined ||
+    !topBarStore.isLogin ||
+    topBarStore.userInfo.mid !== currentAccountId
+  ) {
+    return false
+  }
+  if (liveNewMomentsPendingRetry.value) return true
+
+  const latestUnreadId = topBarStore.latestUnreadMomentId
+  if (latestUnreadId) return isNewerDynamicId(latestUnreadId, newestLoadedMomentId.value)
+
+  // dynamic/entrance 的 dyn_basic_infos 仅列视频动态；在「全部」视图且本轮已同步过顶栏已读后，
+  // 顶栏未读数再次大于 0 说明关注账号发布了非视频新动态。
+  return (
+    activeMomentFilter.value === 'all' && hasSyncedHeadRead.value && topBarStore.newMomentsCount > 0
+  )
+})
+
+async function loadLiveNewMoments() {
+  if (
+    isLoadingLiveNewMoments.value ||
+    isLoadingNewerMoments.value ||
+    isInitialLoading.value ||
+    !newestLoadedMomentId.value
+  ) {
+    return
+  }
+
+  // 顶部卡片已回收时无法在列首衔接，直接走回到最新全量重置。
+  if (hasTrimmedHead.value) {
+    liveNewMomentsPendingRetry.value = false
+    jumpToLatestMoments()
+    return
+  }
+
+  const requestToken = feedRequestToken
+  const requestAccountId = feedAccountId.value
+  if (requestAccountId === undefined || requestAccountId !== getCurrentMomentsAccountId()) return
+  const requestType = activeMomentFilter.value
+  const requestHostMid = selectedHostMid.value
+  const requestGroupId = selectedGroupId.value
+  const topId = newestLoadedMomentId.value
+  const isCurrent = () =>
+    isFeedRequestCurrent(requestToken, requestType, requestHostMid, requestGroupId) &&
+    requestAccountId === getCurrentMomentsAccountId()
+
+  isLoadingLiveNewMoments.value = true
+  try {
+    let pageOffset = ''
+    const fetchedRaw: DataItem[] = []
+    let reachedExistingTop = false
+
+    for (let page = 0; page < 5; page++) {
+      const response = (await api.moment.getMoments({
+        type: requestType,
+        offset: pageOffset || undefined,
+        features: MOMENT_FEED_FEATURES,
+      })) as MomentResult
+      if (!isCurrent()) return
+      if (response.code !== 0) {
+        liveNewMomentsPendingRetry.value = true
+        toast.error(response.message || t('common.load_failed'))
+        return
+      }
+
+      const pageItems = response.data?.items || []
+      for (const item of pageItems) {
+        if (isNewerDynamicId(item.id_str, topId)) fetchedRaw.push(item)
+        else reachedExistingTop = true
+      }
+
+      const nextPageOffset = response.data?.offset || ''
+      if (
+        reachedExistingTop ||
+        !response.data?.has_more ||
+        !nextPageOffset ||
+        nextPageOffset === pageOffset
+      ) {
+        break
+      }
+      pageOffset = nextPageOffset
+    }
+
+    if (!isCurrent()) return
+
+    if (
+      fetchedRaw[0]?.id_str &&
+      isNewerDynamicId(fetchedRaw[0].id_str, newestLoadedMomentId.value)
+    ) {
+      newestLoadedMomentId.value = fetchedRaw[0].id_str
+    }
+    liveNewMomentsPendingRetry.value = false
+    hasSyncedHeadRead.value = true
+    topBarStore.markMomentsHeadRead(requestAccountId)
+
+    if (fetchedRaw.length === 0) return
+
+    const normalizedItems = fetchedRaw.map(mapMoment)
+    void recordUploaderLatestVideoTimes(
+      [
+        ...collectVideoPublicationTimes(fetchedRaw),
+        ...normalizedItems
+          .filter((moment) => moment.isVideo && !moment.isForward && Boolean(moment.author.mid))
+          .map((moment) => ({
+            mid: moment.author.mid,
+            time: moment.publishedAt * 1000,
+          })),
+      ],
+      'moments-page',
+    )
+    const items = normalizedItems
+      .filter((moment) => passesMomentSettings(moment, requestHostMid))
+      .sort((a, b) => b.publishedAt - a.publishedAt)
+    filterScanRawCount.value += normalizedItems.length
+    filterScanKeptCount.value += items.length
+
+    if (items.length > 0) {
+      prependMoments(items)
+      const viewport = scrollViewportRef.value
+      if (viewport) scrollToTop(viewport, 0)
+    }
+  } catch (error) {
+    console.error('加载新动态失败:', error)
+    if (isCurrent()) {
+      liveNewMomentsPendingRetry.value = true
+      toast.error(t('common.load_failed'))
+    }
+  } finally {
+    if (requestToken === feedRequestToken) isLoadingLiveNewMoments.value = false
+  }
+}
+
+function jumpToLastSeenMoments() {
+  pendingLastSeenIds = [...unreadMomentIds.value]
+  skipLastSeenOnce = false
+  resetMomentsScroll()
+  void loadMoments(true)
+}
+
+/**
+ * 在各列顶部插入更新的动态。各列下移量不同，按最大与最小下移量的中值补偿滚动，
+ * 任一列的偏移都不超过列差的一半。
+ */
+function prependMoments(items: DisplayMoment[]) {
+  // 顶部已回收时列首不再是最新内容，不能在其上方插入。
+  if (hasTrimmedHead.value) return
+  const existingIds = new Set(moments.value.map((moment) => moment.id))
+  const fresh = items.filter((moment) => {
+    if (existingIds.has(moment.id)) return false
+    existingIds.add(moment.id)
+    return true
+  })
+  if (!fresh.length) return
+
+  if (!momentColumns.value.length)
+    momentColumns.value = Array.from({ length: Math.max(1, gridColumnCount.value) }, () => [])
+  const prefixColumns = momentColumns.value.map(() => [] as DisplayMoment[])
+  const prefixHeights = prefixColumns.map(() => 0)
+  fresh.forEach((item) => {
+    const columnIndex = findShortestColumnIndex(prefixColumns, prefixHeights)
+    prefixColumns[columnIndex].push(item)
+    prefixHeights[columnIndex] +=
+      (prefixHeights[columnIndex] > 0 ? MOMENTS_LAYOUT_GAP : 0) + getCardHeight(item)
+    prependedCardIds.add(item.id)
+  })
+  const shifts = prefixColumns.map((column, index) =>
+    column.length ? prefixHeights[index] + MOMENTS_LAYOUT_GAP : 0,
+  )
+
+  moments.value = [...fresh, ...moments.value]
+  momentColumns.value = momentColumns.value.map((column, index) => [
+    ...prefixColumns[index],
+    ...column,
+  ])
+  rebuildColumnMetrics()
+  adjustViewportScrollTop((Math.max(...shifts) + Math.min(...shifts)) / 2)
+  updateVirtualColumns()
+  scheduleHeadTrim()
 }
 
 function appendMoments(items: DisplayMoment[]) {
   const wasEmpty = moments.value.length === 0
   const appended: DisplayMoment[] = []
-  if (!momentColumns.value.length)
-    momentColumns.value = Array.from({ length: Math.max(1, gridColumnCount.value) }, () => [])
+  const baseColumns = momentColumns.value.length
+    ? momentColumns.value.map((column) => [...column])
+    : Array.from({ length: Math.max(1, gridColumnCount.value) }, () => [] as DisplayMoment[])
 
-  const existingIds = new Set(moments.value.map(moment => moment.id))
-  const columnHeights = momentColumns.value.map(column => getColumnStackHeight(column))
+  const existingIds = new Set(moments.value.map((moment) => moment.id))
+  const columnHeights = baseColumns.map((column, columnIndex) =>
+    getColumnBottom(column, columnIndex),
+  )
 
   items.forEach((item) => {
-    if (existingIds.has(item.id))
-      return
+    if (existingIds.has(item.id)) return
 
-    const columnIndex = findShortestColumnIndex(momentColumns.value, columnHeights)
-    moments.value.push(item)
+    const columnIndex = findShortestColumnIndex(baseColumns, columnHeights)
     appended.push(item)
-    momentColumns.value[columnIndex].push(item)
-    columnHeights[columnIndex] += (columnHeights[columnIndex] > 0 ? GRID_GAP : 0) + getCardHeight(item)
+    baseColumns[columnIndex].push(item)
+    columnHeights[columnIndex] +=
+      (columnHeights[columnIndex] > 0 ? MOMENTS_LAYOUT_GAP : 0) + getCardHeight(item)
     existingIds.add(item.id)
   })
-  // 初始布局可整体平衡；分页只追加，不能搬动用户正在查看的旧卡片
-  if (wasEmpty)
-    momentColumns.value = balanceColumnBottoms(momentColumns.value).columns
+  if (appended.length > 0) {
+    moments.value = [...moments.value, ...appended]
+    // 初始布局可整体平衡；分页只追加，不能搬动用户正在查看的旧卡片
+    momentColumns.value = wasEmpty ? balanceColumnBottoms(baseColumns).columns : baseColumns
+  } else if (!momentColumns.value.length) {
+    momentColumns.value = baseColumns
+  }
   rebuildColumnMetrics()
   updateVirtualColumns()
   scheduleBottomRebalance()
+  scheduleHeadTrim()
   return appended
 }
 
 const momentsGridStyle = computed(() => ({
   gridTemplateColumns: `repeat(${Math.max(1, gridColumnCount.value)}, ${gridCardWidth.value}px)`,
   justifyContent: 'center',
-  gap: `${GRID_GAP}px`,
+  columnGap: `${MOMENTS_LAYOUT_GAP}px`,
   width: '100%',
 }))
 
-const momentsContentStyle = computed(() => ({
-  width: `${Math.max(1, gridColumnCount.value) * gridCardWidth.value + Math.max(0, gridColumnCount.value - 1) * GRID_GAP}px`,
+const momentsContentWidth = computed(
+  () =>
+    `${Math.max(1, gridColumnCount.value) * gridCardWidth.value + Math.max(0, gridColumnCount.value - 1) * MOMENTS_LAYOUT_GAP}px`,
+)
+
+const layoutStyle = computed(() => ({
+  maxWidth: `${layout.value.pageMaxWidth}px`,
+  '--moments-sidebar-width': `${layout.value.sidebarWidth}px`,
+  '--moments-gap': `${MOMENTS_LAYOUT_GAP}px`,
+  '--moments-widget-gap': `${MOMENTS_LAYOUT_GAP}px`,
+  '--moments-row-gap': `${MOMENTS_LAYOUT_GAP}px`,
+  '--moments-center-width': momentsContentWidth.value,
 }))
 
 function scheduleBottomRebalance() {
   // 滚动过程中不重排，避免瀑布流突然上下跳动
-  if (rebalanceTimer)
-    clearTimeout(rebalanceTimer)
+  if (rebalanceTimer) clearTimeout(rebalanceTimer)
   rebalanceTimer = setTimeout(() => {
     rebalanceTimer = null
-    if (Date.now() < suppressBottomRebalanceUntil)
-      return
+    if (Date.now() < suppressBottomRebalanceUntil) return
+    if (expandedPanelMomentIds.size > 0) return
     if (Date.now() - lastScrollAt < 480) {
       scheduleBottomRebalance()
       return
     }
-    if (momentColumns.value.length < 2 || moments.value.length < 2)
-      return
+    if (momentColumns.value.length < 2 || moments.value.length < 2) return
     const viewport = scrollViewportRef.value
     if (viewport) {
       const distanceFromBottom = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight
       // 分页加载区不再缩短最高列，避免最大 scrollTop 变化把滚动位置向上夹回
-      if (distanceFromBottom < viewport.clientHeight * 1.25)
-        return
+      if (distanceFromBottom < viewport.clientHeight * 1.25) return
     }
-    const heights = momentColumns.value.map(column => getColumnStackHeight(column))
+    const heights = momentColumns.value.map((column, columnIndex) =>
+      getColumnBottom(column, columnIndex),
+    )
     const maxH = Math.max(...heights)
     const minH = Math.min(...heights)
     // 空闲时对列尾做小范围补位，让追加数据后的底边也保持相对平整
-    if (maxH - minH <= Math.max(120, gridCardWidth.value * 0.45))
-      return
+    if (maxH - minH <= Math.max(120, gridCardWidth.value * 0.45)) return
     const balanced = balanceColumnBottoms(momentColumns.value)
     if (balanced.changed) {
       momentColumns.value = balanced.columns
@@ -2536,182 +2323,544 @@ function scheduleBottomRebalance() {
 
 /** 提交卡片高度；瀑布流各列独立变化，不修正全局 scrollTop */
 function commitCardHeight(id: string, next: number, options?: { force?: boolean }) {
-  if (next <= 0)
-    return false
+  if (next <= 0) return false
   const prev = cardHeights[id] || 0
-  const threshold = options?.force ? 1 : (settledHeights.has(id) ? 10 : 4)
-  if (prev > 0 && Math.abs(prev - next) < threshold)
-    return false
+  const threshold = options?.force ? 1 : settledHeights.has(id) ? 10 : 4
+  if (prev > 0 && Math.abs(prev - next) < threshold) return false
 
   cardHeights[id] = next
   const position = cardMetricPositions.get(id)
-  if (position)
-    columnMetrics[position.column]?.set(position.index, next)
+  if (position) {
+    const metrics = columnMetrics[position.column]
+    // 视口上方向上插入的卡片从估算高度变为实测高度时，补偿滚动位置避免内容跳动
+    if (metrics && prependedCardIds.has(id))
+      compensatePrependedCardHeight(
+        getColumnHeadOffset(position.column) + metrics.offsetOf(position.index),
+        metrics.heightOf(position.index),
+        next,
+      )
+    metrics?.set(position.index, next)
+  }
   // 连续两次接近的高度视为稳定，后续忽略小幅 Resize 抖动
-  if (prev > 0 && Math.abs(next - prev) < 24)
-    settledHeights.add(id)
-  else if (prev > 0 && settledHeights.has(id) && Math.abs(next - prev) < 48)
-    settledHeights.add(id)
+  if (prev > 0 && Math.abs(next - prev) < 24) settledHeights.add(id)
+  else if (prev > 0 && settledHeights.has(id) && Math.abs(next - prev) < 48) settledHeights.add(id)
 
   return true
 }
 
-function scheduleVirtualUpdate() {
-  if (isMomentsDisposed || virtualRaf)
-    return
+function adjustViewportScrollTop(delta: number) {
+  const viewport = scrollViewportRef.value
+  if (!viewport || !Number.isFinite(delta) || delta === 0) return
+  const previous = viewport.scrollTop
+  scrollIntent.reset()
+  viewport.scrollTop = Math.max(0, previous + delta)
+  const actualDelta = viewport.scrollTop - previous
+  if (actualDelta !== 0) emitter.emit(OVERLAY_SCROLL_BAR_REBASE, actualDelta)
+}
+
+function compensatePrependedCardHeight(
+  cardTop: number,
+  previousHeight: number,
+  nextHeight: number,
+) {
+  const viewport = scrollViewportRef.value
+  if (!viewport || previousHeight <= 0) return
+  const viewTop = viewport.scrollTop - getGridOffsetTop()
+  if (cardTop + previousHeight > viewTop) return
+  adjustViewportScrollTop((nextHeight - previousHeight) / Math.max(1, momentColumns.value.length))
+}
+
+function cancelVirtualSettle() {
+  if (virtualSettleTimer) {
+    clearTimeout(virtualSettleTimer)
+    virtualSettleTimer = null
+  }
+  if (virtualSettleRaf) {
+    cancelAnimationFrame(virtualSettleRaf)
+    virtualSettleRaf = 0
+  }
+}
+
+function scheduleVirtualSettle() {
+  lastVirtualScrollAt = performance.now()
+  if (virtualSettleTimer || virtualSettleRaf) return
+  const checkSettled = () => {
+    const elapsed = performance.now() - lastVirtualScrollAt
+    if (elapsed < MOMENTS_SETTLE_DELAY_MS) {
+      virtualSettleTimer = setTimeout(checkSettled, Math.max(16, MOMENTS_SETTLE_DELAY_MS - elapsed))
+      return
+    }
+    virtualSettleTimer = null
+    virtualSettleRaf = requestAnimationFrame(() => {
+      virtualSettleRaf = 0
+      if (isMomentsDisposed) return
+      refreshLayoutGeometryCache()
+      if (pendingVirtualSettle) {
+        pendingVirtualSettle = false
+        updateVirtualColumns(false, readViewportScrollTop(), true)
+      }
+    })
+  }
+  virtualSettleTimer = setTimeout(checkSettled, MOMENTS_SETTLE_DELAY_MS)
+}
+
+function runVirtualScrollStep(fromScroll: boolean, knownScrollTop?: number) {
+  const scrollTop = knownScrollTop ?? readViewportScrollTop()
+  updateVirtualColumns(fromScroll, scrollTop)
+  maybeLoadMoreNearBottom(scrollTop)
+  // 仅真实滚动事件触发近顶加载；ResizeObserver / 布局重算不应触发向上请求首页（#1561）
+  if (fromScroll) maybeLoadNewerNearTop(scrollTop)
+}
+
+function scheduleVirtualUpdate(fromScroll = false) {
+  if (isMomentsDisposed || virtualRaf) return
   virtualRaf = window.requestAnimationFrame(() => {
     virtualRaf = 0
-    updateVirtualColumns()
-    maybeLoadMoreNearBottom()
+    runVirtualScrollStep(fromScroll)
   })
 }
 
-/** 全局触底哨兵的本地兜底：滚动到最后一屏附近时直接请求下一页。 */
-function maybeLoadMoreNearBottom() {
+/** 从上次看到的位置开始时，滚动到列表顶部附近向上加载更新的动态。 */
+function maybeLoadNewerNearTop(knownScrollTop?: number) {
   const viewport = scrollViewportRef.value
   if (
-    !viewport
-    || !hasFeedScrollSinceReset
-    || isInitialLoading.value
-    || isLoading.value
-    || noMoreContent.value
-    || !moments.value.length
-    || requiresManualMomentPaging()
+    !viewport ||
+    selectedMoment.value ||
+    !hasNewerMoments.value ||
+    isLoadingNewerMoments.value ||
+    isInitialLoading.value ||
+    !moments.value.length
   ) {
     return
   }
 
-  const distanceFromBottom = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight
-  const threshold = Math.max(LOAD_MORE_AHEAD_PX, viewport.clientHeight * 0.6)
-  if (distanceFromBottom <= threshold)
-    void loadMoments()
+  const scrollTop = knownScrollTop ?? readViewportScrollTop(viewport)
+  const viewportHeight = cachedViewportHeight || viewport.clientHeight || window.innerHeight
+  const distanceFromGridTop = scrollTop - getGridOffsetTop(true)
+  if (distanceFromGridTop <= Math.max(LOAD_MORE_AHEAD_PX, viewportHeight * 0.6)) {
+    const options = scrollIntent.nearTop(scrollTop)
+    if (options) void loadNewerMoments(options)
+  }
 }
 
-function getGridOffsetTop() {
+async function loadNewerMoments(options: { allowReachTop?: boolean } = {}) {
+  if (!hasNewerMoments.value || isLoadingNewerMoments.value || !newestLoadedMomentId.value) return
+
+  const requestToken = feedRequestToken
+  const requestAccountId = feedAccountId.value
+  if (requestAccountId !== getCurrentMomentsAccountId()) return
+  const requestType = activeMomentFilter.value
+  const requestHostMid = selectedHostMid.value
+  const requestGroupId = selectedGroupId.value
+  const isCurrent = () =>
+    isFeedRequestCurrent(requestToken, requestType, requestHostMid, requestGroupId) &&
+    requestAccountId === getCurrentMomentsAccountId()
+  isLoadingNewerMoments.value = true
+  try {
+    // 本地过滤可能把一批全部滤掉；列表停在顶部时无法再触发滚动，因此继续向上直到有内容可插入
+    for (let attempt = 0; attempt < 3 && hasNewerMoments.value; attempt++) {
+      const result = await fetchNewerMoments<DataItem>(
+        async (pageOffset) => {
+          if (!isCurrent()) return null
+          const response = (await api.moment.getMoments({
+            type: requestType,
+            offset: pageOffset || undefined,
+            features: MOMENT_FEED_FEATURES,
+          })) as MomentResult
+          if (!isCurrent() || response.code !== 0) return null
+          return {
+            items: response.data?.items || [],
+            offset: response.data?.offset || '',
+            hasMore: Boolean(response.data?.has_more),
+          }
+        },
+        unreadMomentIds.value,
+        newestLoadedMomentId.value,
+        MOMENTS_LAST_SEEN_STEP,
+        5,
+        { allowReachTop: options.allowReachTop },
+      )
+      if (!result || !isCurrent()) return
+
+      if (result.items[0]?.id_str) newestLoadedMomentId.value = result.items[0].id_str
+      if (result.reachedTop) {
+        hasNewerMoments.value = false
+        hasSyncedHeadRead.value = true
+        if (requestAccountId && requestAccountId === getCurrentMomentsAccountId()) {
+          topBarStore.markMomentsHeadRead(requestAccountId)
+        }
+      }
+      if (result.items.length === 0) break
+
+      const normalizedItems = result.items.map(mapMoment)
+      void recordUploaderLatestVideoTimes(
+        collectVideoPublicationTimes(result.items),
+        'moments-page',
+      )
+      const items = normalizedItems
+        .filter((moment) => passesMomentSettings(moment, requestHostMid))
+        .sort((a, b) => b.publishedAt - a.publishedAt)
+      filterScanRawCount.value += normalizedItems.length
+      filterScanKeptCount.value += items.length
+      if (items.length) {
+        prependMoments(items)
+        break
+      }
+    }
+  } catch (error) {
+    console.error('加载更新的动态失败:', error)
+  } finally {
+    if (requestToken === feedRequestToken) isLoadingNewerMoments.value = false
+  }
+}
+
+/** 全局触底哨兵的本地兜底：滚动到最后一屏附近时直接请求下一页。 */
+function maybeLoadMoreNearBottom(knownScrollTop?: number) {
+  const viewport = scrollViewportRef.value
+  if (
+    !viewport ||
+    !hasFeedScrollSinceReset ||
+    isInitialLoading.value ||
+    isLoading.value ||
+    noMoreContent.value ||
+    !moments.value.length ||
+    requiresManualMomentPaging()
+  ) {
+    return
+  }
+
+  const scrollTop = knownScrollTop ?? readViewportScrollTop(viewport)
+  const viewportHeight = cachedViewportHeight || viewport.clientHeight || window.innerHeight
+  const threshold = Math.max(LOAD_MORE_AHEAD_PX, viewportHeight * 0.6)
+  // 优先使用列高索引估算距底距离，避免滚动每帧读取 viewport.scrollHeight 触发强制重排。
+  if (columnMetrics.length > 0 && cachedGridOffsetTop !== null) {
+    let maxColumnBottom = 0
+    for (let i = 0; i < columnMetrics.length; i++) {
+      const col = momentColumns.value[i]
+      if (!col) continue
+      const bottom = getColumnHeadOffset(i) + columnMetrics[i].offsetOf(col.length)
+      if (bottom > maxColumnBottom) maxColumnBottom = bottom
+    }
+    const distanceFromBottom = cachedGridOffsetTop + maxColumnBottom - (scrollTop + viewportHeight)
+    if (distanceFromBottom <= threshold) void loadMoments()
+    return
+  }
+
+  const distanceFromBottom = viewport.scrollHeight - scrollTop - viewportHeight
+  if (distanceFromBottom <= threshold) void loadMoments()
+}
+
+function getGridOffsetTop(preferCache = false) {
+  if (preferCache && cachedGridOffsetTop !== null) return cachedGridOffsetTop
   const grid = gridRef.value
   const viewport = scrollViewportRef.value
-  if (!grid || !viewport)
-    return 0
+  if (!grid || !viewport) return 0
 
   const gridRect = grid.getBoundingClientRect()
-  const viewportRect = viewport.getBoundingClientRect()
-  return gridRect.top - viewportRect.top + viewport.scrollTop
+  const viewportTop = isDocumentScrollViewport(viewport) ? 0 : viewport.getBoundingClientRect().top
+  const offsetTop = gridRect.top - viewportTop + readViewportScrollTop(viewport)
+  cachedGridOffsetTop = offsetTop
+  return offsetTop
 }
 
 function rebuildColumnMetrics() {
-  if (isMomentsDisposed)
-    return
+  if (isMomentsDisposed) return
+  mountedColumnWindows = []
   cardMetricPositions.clear()
   columnMetrics = momentColumns.value.map((column, columnIndex) => {
     const metrics = new MasonryColumnMetrics()
-    metrics.reset(column.map((moment, index) => {
-      cardMetricPositions.set(moment.id, { column: columnIndex, index })
-      return getCardHeight(moment)
-    }), GRID_GAP)
+    metrics.reset(
+      column.map((moment, index) => {
+        cardMetricPositions.set(moment.id, { column: columnIndex, index })
+        return getCardHeight(moment)
+      }),
+      MOMENTS_LAYOUT_GAP,
+    )
     return metrics
   })
 }
 
-function updateVirtualColumns() {
-  if (isMomentsDisposed)
-    return
+function updateVirtualColumns(fromScroll = false, knownScrollTop?: number, forceSync = false) {
+  if (isMomentsDisposed) return
   if (!momentColumns.value.length) {
-    virtualColumns.value = []
+    mountedColumnWindows = []
+    if (virtualColumns.value.length) virtualColumns.value = []
     return
+  }
+
+  if (!fromScroll && (cachedGridOffsetTop === null || cachedViewportHeight <= 0)) {
+    refreshLayoutGeometryCache()
   }
 
   const viewport = scrollViewportRef.value
-  const scrollTop = viewport?.scrollTop ?? 0
-  const viewportHeight = viewport?.clientHeight ?? window.innerHeight
-  const gridOffsetTop = getGridOffsetTop()
-  const viewStart = scrollTop - gridOffsetTop - OVERSCAN_PX
-  const viewEnd = scrollTop - gridOffsetTop + viewportHeight + OVERSCAN_PX
+  const viewportHeight =
+    cachedViewportHeight ||
+    (viewport && !isDocumentScrollViewport(viewport)
+      ? viewport.clientHeight
+      : window.innerHeight) ||
+    window.innerHeight
+  const scrollTop = knownScrollTop ?? readViewportScrollTop(viewport)
+  const viewTop = scrollTop - getGridOffsetTop(fromScroll)
+  const viewBottom = viewTop + viewportHeight
+  const renderBuffer = Math.min(viewportHeight / 2, MOMENTS_RENDER_BUFFER_PX)
+  const retainBuffer = Math.min(viewportHeight, MOMENTS_RETAIN_BUFFER_PX)
+  const scrollRetainBuffer = Math.min(viewportHeight * 2.5, 2200)
+
+  let maxHeadOffset = 0
+  for (let i = 0; i < momentColumns.value.length; i++) {
+    const headOffset = getColumnHeadOffset(i)
+    if (headOffset > maxHeadOffset) maxHeadOffset = headOffset
+  }
+  const nextNearTrimmed = hasTrimmedHead.value && viewTop < maxHeadOffset + viewportHeight
+  if (isNearTrimmedHead.value !== nextNearTrimmed) isNearTrimmedHead.value = nextNearTrimmed
+
+  // 滚动滞回：只要各列已挂载区间仍覆盖安全缓冲且顶部 spacer 未变，直接跳过 virtualColumns 重算与整页 patch。
+  if (
+    fromScroll &&
+    !forceSync &&
+    mountedColumnWindows.length === momentColumns.value.length &&
+    columnMetrics.length === momentColumns.value.length
+  ) {
+    const minBefore = Math.min(viewportHeight * 0.25, 240)
+    const minAfter = Math.min(viewportHeight * 0.5, 480)
+    let allCovered = true
+    for (let columnIndex = 0; columnIndex < momentColumns.value.length; columnIndex++) {
+      const column = momentColumns.value[columnIndex]
+      const mounted = mountedColumnWindows[columnIndex]
+      const metrics = columnMetrics[columnIndex]
+      if (!metrics || !mounted) {
+        allCovered = false
+        break
+      }
+      const headOffset = getColumnHeadOffset(columnIndex)
+      const required = metrics.getWindow(
+        viewTop - minBefore - headOffset,
+        viewBottom + minAfter - headOffset,
+      )
+      const expectedTopPad = getVirtualTopPad(
+        headOffset,
+        mounted.start,
+        Math.max(0, metrics.offsetOf(mounted.start) - MOMENTS_LAYOUT_GAP),
+      )
+      if (
+        mounted.start > required.start ||
+        mounted.end < required.end ||
+        mounted.end > column.length ||
+        Math.abs(expectedTopPad - mounted.topPad) >= 0.5
+      ) {
+        allCovered = false
+        break
+      }
+    }
+    if (allCovered) {
+      pendingVirtualSettle = true
+      scheduleVirtualSettle()
+      return
+    }
+  }
 
   const previous = virtualColumns.value
+  const effectiveRetainBuffer = fromScroll && !forceSync ? scrollRetainBuffer : retainBuffer
+  const nextMounted: { start: number; end: number; topPad: number }[] = []
+  let needsSettleTrim = false
   const next = momentColumns.value.map((column, columnIndex) => {
-    const { start, end, topPad, bottomPad } = columnMetrics[columnIndex].getWindow(viewStart, viewEnd)
-    return { topPad, bottomPad, items: column.slice(start, end) }
+    const headOffset = getColumnHeadOffset(columnIndex)
+    const win = columnMetrics[columnIndex].getWindow(
+      viewTop - renderBuffer - headOffset,
+      viewBottom + renderBuffer - headOffset,
+      {
+        start: viewTop - effectiveRetainBuffer - headOffset,
+        end: viewBottom + effectiveRetainBuffer - headOffset,
+        isMounted: (index) => cardElements.has(column[index].id),
+      },
+    )
+    const topPad = getVirtualTopPad(headOffset, win.start, win.topPad)
+    nextMounted.push({ start: win.start, end: win.end, topPad })
+    if (fromScroll && !forceSync && win.end - win.start > 0) {
+      const settled = columnMetrics[columnIndex].getWindow(
+        viewTop - renderBuffer - headOffset,
+        viewBottom + renderBuffer - headOffset,
+        {
+          start: viewTop - retainBuffer - headOffset,
+          end: viewBottom + retainBuffer - headOffset,
+          isMounted: (index) => cardElements.has(column[index].id),
+        },
+      )
+      if (win.start < settled.start || win.end > settled.end) needsSettleTrim = true
+    }
+    return {
+      topPad,
+      bottomPad: win.bottomPad,
+      items: column.slice(win.start, win.end),
+    }
   })
+  mountedColumnWindows = nextMounted
+  pendingVirtualSettle = needsSettleTrim
+  if (needsSettleTrim) scheduleVirtualSettle()
+
   // 滚动尚未跨卡片边界时复用窗口，避免每帧触发卡片 patch / ref 回调与测量。
-  if (next.length !== previous.length || next.some((column, index) => {
-    const old = previous[index]
-    return column.topPad !== old.topPad || column.bottomPad !== old.bottomPad
-      || column.items.length !== old.items.length
-      || column.items.some((moment, itemIndex) => moment !== old.items[itemIndex])
-  })) {
+  if (
+    next.length !== previous.length ||
+    next.some((column, index) => {
+      const old = previous[index]
+      return (
+        column.topPad !== old.topPad ||
+        column.bottomPad !== old.bottomPad ||
+        column.items.length !== old.items.length ||
+        column.items.some((moment, itemIndex) => moment !== old.items[itemIndex])
+      )
+    })
+  ) {
     virtualColumns.value = next
   }
-
-  prunePreviewCache()
 }
 
-function prunePreviewCache() {
-  const keys = Object.keys(previewUrls)
-  if (keys.length <= MAX_PREVIEW_CACHE)
+/**
+ * 顶部 spacer 高度。spacer 与卡片之间由 CSS 提供一个行间距，
+ * 因此回收区域的 spacer 要扣除该间距，首张卡片才能停在原位置。
+ */
+function getVirtualTopPad(headOffset: number, start: number, topPad: number) {
+  if (headOffset <= 0) return topPad
+  return start > 0 ? headOffset + topPad : Math.max(0, headOffset - MOMENTS_LAYOUT_GAP)
+}
+
+function scheduleHeadTrim() {
+  if (
+    isMomentsDisposed ||
+    document.hidden ||
+    headTrimTimer ||
+    moments.value.length <= MOMENTS_MEMORY_MAX_ITEMS
+  )
+    return
+  headTrimTimer = setTimeout(() => {
+    headTrimTimer = null
+    if (isMomentsDisposed) return
+    // 加载、分页恢复滚动或滚动中回收都会让补偿后的位置被覆盖或打断惯性滚动。
+    // 后台标签页不轮询，回到前台时再安排。
+    if (document.hidden) return
+    if (
+      isLoading.value ||
+      isLoadingNewerMoments.value ||
+      pendingPaginationScrollRestores > 0 ||
+      Date.now() - lastScrollAt < 480
+    ) {
+      scheduleHeadTrim()
+      return
+    }
+    trimMomentsHead()
+  }, 720)
+}
+
+function cancelHeadTrim() {
+  if (headTrimTimer) clearTimeout(headTrimTimer)
+  headTrimTimer = null
+}
+
+function releaseMomentState(ids: Set<string>) {
+  ids.forEach((id) => {
+    delete cardHeights[id]
+    delete coverRatios[id]
+    settledHeights.delete(id)
+    revealedCardIds.delete(id)
+    prependedCardIds.delete(id)
+    readyCardIds.delete(id)
+    enteringCardIds.delete(id)
+    expandedPanelMomentIds.delete(id)
+    const enterTimer = cardEnterTimers.get(id)
+    if (enterTimer) clearTimeout(enterTimer)
+    cardEnterTimers.delete(id)
+  })
+  if (ids.has(hoveredMediaId.value)) clearMomentPreview()
+}
+
+/**
+ * 动态超过内存上限时，回收视口上方很远处的早期卡片。
+ * 各列只移除列首连续的一段，按底边从上到下选取；各列共同的回收高度整体收起并补偿滚动，
+ * 其余部分保留为顶部 spacer，因此可见内容与各列相对位置都不变。
+ */
+function trimMomentsHead() {
+  if (isMomentsDisposed || moments.value.length <= MOMENTS_MEMORY_MAX_ITEMS) return
+  const viewport = scrollViewportRef.value
+  const columns = momentColumns.value
+  if (
+    !viewport?.clientHeight ||
+    isProgrammaticScrollActive(viewport) ||
+    !columns.length ||
+    columnMetrics.length !== columns.length
+  )
     return
 
-  keys.forEach((id) => {
-    if (id === hoveredMediaId.value)
-      return
-    if (visibleMomentIds.has(id))
-      return
-    delete previewUrls[id]
-  })
+  const viewTop = viewport.scrollTop - getGridOffsetTop()
+  const cutoff = viewTop - viewport.clientHeight * MOMENTS_TRIM_KEEP_SCREENS
+  if (cutoff <= 0) return
 
-  // 仍过多时淘汰更早的非悬停项
-  const remain = Object.keys(previewUrls).filter(id => id !== hoveredMediaId.value)
-  if (remain.length > MAX_PREVIEW_CACHE) {
-    remain.slice(0, remain.length - MAX_PREVIEW_CACHE).forEach((id) => {
-      delete previewUrls[id]
-    })
-  }
+  const candidates: Array<{ column: number; bottom: number }> = []
+  columns.forEach((column, columnIndex) => {
+    const metrics = columnMetrics[columnIndex]
+    const headOffset = getColumnHeadOffset(columnIndex)
+    // 每列至少保留一张卡片，后续追加仍以它为基准排布。
+    for (let index = 0; index < column.length - 1; index++) {
+      const bottom = headOffset + metrics.offsetOf(index) + metrics.heightOf(index)
+      if (bottom >= cutoff) break
+      candidates.push({ column: columnIndex, bottom })
+    }
+  })
+  if (!candidates.length) return
+
+  // 同列卡片底边随下标递增，取全局最靠上的若干张即为各列的列首前缀。
+  candidates.sort((a, b) => a.bottom - b.bottom)
+  const removeCounts = columns.map(() => 0)
+  candidates
+    .slice(0, moments.value.length - MOMENTS_MEMORY_TRIM_TARGET)
+    .forEach((candidate) => removeCounts[candidate.column]++)
+
+  const removedIds = new Set<string>()
+  const nextOffsets = columns.map((column, columnIndex) => {
+    const count = removeCounts[columnIndex]
+    column.slice(0, count).forEach((moment) => removedIds.add(moment.id))
+    return (
+      getColumnHeadOffset(columnIndex) + (count ? columnMetrics[columnIndex].offsetOf(count) : 0)
+    )
+  })
+  if (!removedIds.size) return
+
+  // 剩余回收高度要么为 0，要么大于行间距，否则 spacer 无法表达该位置。
+  let collapse = Math.min(...nextOffsets)
+  if (
+    nextOffsets.some((offset) => offset - collapse > 0 && offset - collapse <= MOMENTS_LAYOUT_GAP)
+  )
+    collapse = Math.max(0, collapse - MOMENTS_LAYOUT_GAP * 2)
+
+  columnHeadOffsets = nextOffsets.map((offset) => offset - collapse)
+  momentColumns.value = columns.map((column, columnIndex) =>
+    column.slice(removeCounts[columnIndex]),
+  )
+  moments.value = moments.value.filter((moment) => !removedIds.has(moment.id))
+  releaseMomentState(removedIds)
+  // 列首已不是本轮加载的最新内容，停止向上衔接更新的动态。
+  hasNewerMoments.value = false
+  hasTrimmedHead.value = true
+  rebuildColumnMetrics()
+  if (collapse > 0) adjustViewportScrollTop(-collapse)
+  updateVirtualColumns()
 }
 
 /** 卡片仅在第一次完成测量时播放入场动画，虚拟列表重新挂载不重复播放 */
 function markCardReady(id: string) {
   readyCardIds.add(id)
-  if (revealedCardIds.has(id))
-    return
+  if (revealedCardIds.has(id)) return
 
   revealedCardIds.add(id)
   enteringCardIds.add(id)
   const previousTimer = cardEnterTimers.get(id)
-  if (previousTimer)
-    clearTimeout(previousTimer)
-  cardEnterTimers.set(id, setTimeout(() => {
-    enteringCardIds.delete(id)
-    cardEnterTimers.delete(id)
-  }, 240))
-}
-
-function fitVideoCardDescription(card: HTMLElement) {
-  const body = card.querySelector<HTMLElement>('.moment-card__main--video:not(.moment-card__main--live) .moment-card__body')
-  const description = body?.querySelector<HTMLElement>('.moment-card__desc')
-  if (!body || !description)
-    return
-
-  // 先解除上一次测量得到的限制，让纵向卡片也能按当前宽高重新展开。
-  body.style.removeProperty('--moment-card-description-lines')
-
-  const bodyStyle = getComputedStyle(body)
-  const title = body.querySelector<HTMLElement>('.moment-card__title')
-  const titleStyle = title ? getComputedStyle(title) : undefined
-  const occupiedHeight = title
-    ? title.getBoundingClientRect().height
-    + Number.parseFloat(titleStyle?.marginTop || '0')
-    + Number.parseFloat(titleStyle?.marginBottom || '0')
-    : 0
-  const availableHeight = body.clientHeight
-    - Number.parseFloat(bodyStyle.paddingTop)
-    - Number.parseFloat(bodyStyle.paddingBottom)
-    - occupiedHeight
-  const lineHeight = Number.parseFloat(getComputedStyle(description).lineHeight)
-
-  if (!Number.isFinite(lineHeight) || lineHeight <= 0)
-    return
-
-  const visibleLines = Math.max(1, Math.floor((availableHeight + 0.5) / lineHeight))
-  body.style.setProperty('--moment-card-description-lines', String(visibleLines))
+  if (previousTimer) clearTimeout(previousTimer)
+  cardEnterTimers.set(
+    id,
+    setTimeout(() => {
+      enteringCardIds.delete(id)
+      cardEnterTimers.delete(id)
+    }, 240),
+  )
 }
 
 function bindCardEl(el: Element | null, moment: DisplayMoment) {
@@ -2722,19 +2871,12 @@ function bindCardEl(el: Element | null, moment: DisplayMoment) {
       visibilityObserver?.unobserve(previous)
       cardElements.delete(moment.id)
     }
-    visibleMomentIds.delete(moment.id)
     readyCardIds.delete(moment.id)
     enteringCardIds.delete(moment.id)
     const enterTimer = cardEnterTimers.get(moment.id)
-    if (enterTimer)
-      clearTimeout(enterTimer)
+    if (enterTimer) clearTimeout(enterTimer)
     cardEnterTimers.delete(moment.id)
-    if (hoveredMediaId.value === moment.id) {
-      hoveredMediaId.value = ''
-      cleanupLivePreviewPlayer()
-    }
-    if (previewUrls[moment.id])
-      delete previewUrls[moment.id]
+    if (hoveredMediaId.value === moment.id) clearMomentPreview()
     return
   }
 
@@ -2744,25 +2886,13 @@ function bindCardEl(el: Element | null, moment: DisplayMoment) {
   }
 
   cardElements.set(moment.id, el)
-  cardMeasureObserver?.observe(el)
-  visibilityObserver?.observe(el)
   el.dataset.momentId = moment.id
-  fitVideoCardDescription(el)
-
-  // 初次挂载写入实测高度（带阈值，避免反复抖）
-  const measured = Math.round(el.getBoundingClientRect().height)
-  if (measured > 0) {
-    commitCardHeight(moment.id, measured)
-    requestAnimationFrame(() => {
-      if (cardElements.get(moment.id) === el) {
-        fitVideoCardDescription(el)
-        markCardReady(moment.id)
-      }
-    })
-  }
-  else if (!cardHeights[moment.id]) {
+  // 高度实测交由 ResizeObserver 在布局后异步回填，避免在 Vue 批量挂载回调里同步读取 rect 触发强制回流。
+  if (!cardHeights[moment.id]) {
     commitCardHeight(moment.id, estimateCardHeight(moment), { force: true })
   }
+  cardMeasureObserver?.observe(el)
+  visibilityObserver?.observe(el)
 }
 
 function setupVirtualObservers() {
@@ -2774,14 +2904,10 @@ function setupVirtualObservers() {
     entries.forEach((entry) => {
       const card = entry.target as HTMLElement
       const id = card.dataset.momentId
-      if (!id)
-        return
-      fitVideoCardDescription(card)
+      if (!id || cardElements.get(id) !== card) return
       const next = Math.round(entry.contentRect.height)
-      if (commitCardHeight(id, next))
-        changed = true
-      if (next > 0)
-        markCardReady(id)
+      if (commitCardHeight(id, next)) changed = true
+      if (next > 0) markCardReady(id)
     })
     if (changed) {
       scheduleVirtualUpdate()
@@ -2790,26 +2916,18 @@ function setupVirtualObservers() {
     }
   })
 
-  visibilityObserver = new IntersectionObserver((entries) => {
-    entries.forEach((entry) => {
-      const id = (entry.target as HTMLElement).dataset.momentId
-      if (!id)
-        return
-      if (entry.isIntersecting)
-        visibleMomentIds.add(id)
-      else
-        visibleMomentIds.delete(id)
-
-      // 离开视口时释放该卡预览资源
-      if (!entry.isIntersecting && hoveredMediaId.value !== id && previewUrls[id])
-        delete previewUrls[id]
-    })
-    prunePreviewCache()
-  }, {
-    root: scrollViewportRef.value,
-    rootMargin: '200px 0px',
-    threshold: 0.01,
-  })
+  visibilityObserver = new IntersectionObserver(
+    (entries) => {
+      const hoveredCard = cardElements.get(hoveredMediaId.value)
+      if (!hoveredCard || activePreviewVideo?.element.matches(':fullscreen')) return
+      // 卡片仍在挂载缓冲区内时，滑出视口也立即释放预览。
+      if (entries.findLast((entry) => entry.target === hoveredCard)?.isIntersecting === false)
+        clearMomentPreview()
+    },
+    {
+      root: isDocumentScrollViewport(scrollViewportRef.value) ? null : scrollViewportRef.value,
+    },
+  )
 
   // 观察器重建后重新绑定当前虚拟窗口内的卡片
   cardElements.forEach((el) => {
@@ -2821,38 +2939,54 @@ function setupVirtualObservers() {
 function handleViewportScroll() {
   hasFeedScrollSinceReset = true
   lastScrollAt = Date.now()
-  scheduleVirtualUpdate()
+  scheduleVirtualUpdate(true)
+  scheduleHeadTrim()
+}
+
+function handleDocumentScrollFrame(scrollY: number) {
+  if (isMomentsDisposed) return
+  hasFeedScrollSinceReset = true
+  lastScrollAt = Date.now()
+  runVirtualScrollStep(true, scrollY)
+  scheduleHeadTrim()
 }
 
 function attachViewportScroll() {
   const viewport = scrollViewportRef.value
-  if (!viewport || attachedScrollViewport === viewport)
+  if (!viewport) return
+  if (isDocumentScrollViewport(viewport)) {
+    if (stopDocumentScroll) return
+    detachViewportScroll()
+    stopDocumentScroll = subscribeDocumentScroll(handleDocumentScrollFrame, 'write')
     return
+  }
+  if (attachedScrollTarget === viewport) return
   detachViewportScroll()
   viewport.addEventListener('scroll', handleViewportScroll, { passive: true })
-  attachedScrollViewport = viewport
+  attachedScrollTarget = viewport
 }
 
 function detachViewportScroll() {
-  attachedScrollViewport?.removeEventListener('scroll', handleViewportScroll)
-  attachedScrollViewport = null
+  stopDocumentScroll?.()
+  stopDocumentScroll = undefined
+  attachedScrollTarget?.removeEventListener('scroll', handleViewportScroll)
+  attachedScrollTarget = null
 }
 
 function handleCoverLoad(event: Event, momentId: string) {
   const img = event.target as HTMLImageElement
-  if (!img.naturalWidth || !img.naturalHeight)
-    return
+  if (!img.naturalWidth || !img.naturalHeight) return
 
   const ratio = getSafeImageRatio(img.naturalWidth, img.naturalHeight)
-  if (!ratio)
-    return
-  const moment = moments.value.find(item => item.id === momentId)
+  if (!ratio) return
+  const moment = moments.value.find((item) => item.id === momentId)
+  if (!moment) return
   const prevRatio = coverRatios[momentId]
   coverRatios[momentId] = ratio
 
   // 封面比例变化会改估算高度；若尚未实测稳定，用估算高度更新并补偿滚动
   if (!settledHeights.has(momentId) && (!prevRatio || Math.abs(prevRatio - ratio) > 0.01)) {
-    if (moment && !cardHeights[momentId]) {
+    if (!cardHeights[momentId]) {
       commitCardHeight(momentId, estimateCardHeight(moment), { force: true })
       scheduleVirtualUpdate()
     }
@@ -2860,42 +2994,33 @@ function handleCoverLoad(event: Event, momentId: string) {
 }
 
 function releasePreviewVideoElement(video: HTMLVideoElement | null | undefined) {
-  if (!video)
-    return
+  if (!video) return
   try {
     video.pause()
+    const hadSource = Boolean(video.srcObject || video.hasAttribute('src') || video.currentSrc)
     video.srcObject = null
     video.removeAttribute('src')
     video.querySelectorAll('source').forEach((source) => {
       source.removeAttribute('src')
       source.removeAttribute('srcset')
     })
-    video.load()
-  }
-  catch {
+    if (hadSource) video.load()
+  } catch {
     // 已卸载的媒体元素可能拒绝 load；其引用仍会在下方释放。
   }
 }
 
 function cleanupLivePreviewPlayer() {
   previewPlaybackGeneration += 1
-  if (liveHlsPlayer) {
-    try {
-      liveHlsPlayer.destroy()
-    }
-    catch {
-      // 即使播放器库销毁失败，也必须继续释放媒体元素引用。
-    }
-    liveHlsPlayer = null
-  }
+  previewPlaybackAbort?.abort()
+  previewPlaybackAbort = null
   if (liveFlvPlayer) {
     try {
       liveFlvPlayer.pause()
       liveFlvPlayer.unload()
       liveFlvPlayer.detachMediaElement()
       liveFlvPlayer.destroy()
-    }
-    catch {
+    } catch {
       // 预览销毁失败可忽略
     }
     liveFlvPlayer = null
@@ -2904,85 +3029,72 @@ function cleanupLivePreviewPlayer() {
   activePreviewVideo = null
 }
 
+function applyMomentPreviewUrls(candidates: string[]) {
+  previewUrl.value = candidates[0] ?? ''
+  previewBackupUrls.value = candidates.slice(1)
+}
+
+function clearMomentPreview() {
+  loadPcPreview = undefined
+  hoveredMediaId.value = ''
+  previewUrl.value = ''
+  previewBackupUrls.value = []
+  cleanupLivePreviewPlayer()
+}
+
 async function setupStreamPreview(url: string, videoEl: HTMLVideoElement, momentId: string) {
   cleanupLivePreviewPlayer()
   const generation = previewPlaybackGeneration
   activePreviewVideo = { id: momentId, element: videoEl }
 
-  const isCurrentPreview = () => (
-    generation === previewPlaybackGeneration
-    && activePreviewVideo?.element === videoEl
-    && activePreviewVideo.id === momentId
-    && hoveredMediaId.value === momentId
-    && videoEl.isConnected
-  )
+  const isCurrentPreview = () =>
+    generation === previewPlaybackGeneration &&
+    activePreviewVideo?.element === videoEl &&
+    activePreviewVideo.id === momentId &&
+    hoveredMediaId.value === momentId &&
+    videoEl.isConnected
 
   if (url.includes('.flv')) {
     try {
-      const flvjsModule = await import('flv.js')
-      const flvjs = flvjsModule.default
-      if (!flvjs.isSupported() || !isCurrentPreview())
-        return
+      const flvjs = await loadFlvjs()
+      if (!flvjs.isSupported() || !isCurrentPreview()) return
 
-      liveFlvPlayer = flvjs.createPlayer({
-        type: 'flv',
-        url,
-        isLive: true,
-      }, {
-        enableWorker: false,
-        enableStashBuffer: false,
-        stashInitialSize: 128,
-        lazyLoad: false,
-      })
+      liveFlvPlayer = flvjs.createPlayer(
+        {
+          type: 'flv',
+          url,
+          isLive: true,
+        },
+        {
+          enableWorker: false,
+          enableStashBuffer: false,
+          stashInitialSize: 128,
+          lazyLoad: false,
+        },
+      )
       liveFlvPlayer.attachMediaElement(videoEl)
       liveFlvPlayer.load()
       void videoEl.play().catch(() => {})
-    }
-    catch {
+    } catch {
       // 直播预览失败时保留封面
     }
     return
   }
 
-  if (url.includes('m3u8')) {
-    try {
-      const Hls = (await import('hls.js')).default
-      if (!isCurrentPreview())
-        return
-      if (Hls.isSupported()) {
-        liveHlsPlayer = new Hls({
-          enableWorker: true,
-          lowLatencyMode: true,
-          maxBufferLength: 10,
-        })
-        liveHlsPlayer.loadSource(url)
-        liveHlsPlayer.attachMedia(videoEl)
-        liveHlsPlayer.on(Hls.Events.MANIFEST_PARSED, () => {
-          if (isCurrentPreview())
-            void videoEl.play().catch(() => {})
-        })
-        return
-      }
-      if (videoEl.canPlayType('application/vnd.apple.mpegurl')) {
-        videoEl.src = url
-        void videoEl.play().catch(() => {})
-      }
-    }
-    catch {
-      // 直播预览失败时保留封面
-    }
-    return
-  }
-
-  videoEl.src = url
-  void videoEl.play().catch(() => {})
+  previewPlaybackAbort = new AbortController()
+  loadVideoWithFallback(videoEl, [url, ...previewBackupUrls.value], {
+    signal: previewPlaybackAbort.signal,
+    onAllFailed: () => {
+      if (!isCurrentPreview()) return
+      if (loadPcPreview) void loadPcPreview()
+      else clearMomentPreview()
+    },
+  })
 }
 
 function isMomentPreviewEnabled(moment: DisplayMoment) {
-  if (moment.isLive)
-    return settings.value.momentsEnableLivePreview
-  if (moment.isVideo || moment.forward?.video)
-    return settings.value.momentsEnableVideoPreview
+  if (moment.isLive) return settings.value.momentsEnableLivePreview
+  if (moment.isVideo || moment.forward?.video) return settings.value.momentsEnableVideoPreview
   return false
 }
 
@@ -2991,17 +3103,10 @@ function cacheVideoCid(bvid: string, cid: number) {
   videoCidCache.set(bvid, cid)
   while (videoCidCache.size > MAX_VIDEO_CID_CACHE) {
     const oldestBvid = videoCidCache.keys().next().value
-    if (!oldestBvid)
-      break
+    if (!oldestBvid) break
     videoCidCache.delete(oldestBvid)
+    delete videoAspectRatios[oldestBvid]
   }
-}
-
-function cacheVideoAspectRatio(bvid: string, dimension: any) {
-  const ratio = getDimensionAspectRatio(dimension)
-  if (ratio)
-    videoAspectRatios[bvid] = ratio
-  return ratio
 }
 
 async function getVideoCid(bvid: string) {
@@ -3012,16 +3117,15 @@ async function getVideoCid(bvid: string) {
   }
 
   const pendingRequest = videoCidRequests.get(bvid)
-  if (pendingRequest)
-    return pendingRequest
+  if (pendingRequest) return pendingRequest
 
-  const request = api.video.getVideoPageList({ bvid })
+  const request = api.video
+    .getVideoPageList({ bvid })
     .then((response) => {
-      if (response.code === 0)
-        cacheVideoAspectRatio(bvid, response.data?.[0]?.dimension)
       const cid = Number(response.code === 0 ? response.data?.[0]?.cid : 0)
-      if (!cid)
-        return undefined
+      if (!cid || isMomentsDisposed) return undefined
+      const ratio = getDimensionAspectRatio(response.data?.[0]?.dimension)
+      if (ratio) videoAspectRatios[bvid] = ratio
       cacheVideoCid(bvid, cid)
       return cid
     })
@@ -3032,12 +3136,19 @@ async function getVideoCid(bvid: string) {
 }
 
 function handleMediaEnter(moment: DisplayMoment) {
-  if (!isMomentPreviewEnabled(moment) || hoveredMediaId.value === moment.id)
+  if (
+    document.hidden ||
+    !isMomentPreviewEnabled(moment) ||
+    hoveredMediaId.value === moment.id ||
+    activePreviewVideo?.element.matches(':fullscreen')
+  ) {
     return
+  }
 
+  clearMomentPreview()
   hoveredMediaId.value = moment.id
   const generation = previewRequestGeneration
-  const delay = moment.isLive ? 0 : (settings.value.momentsVideoPreviewDelayed ? 1200 : 500)
+  const delay = moment.isLive ? 0 : getVideoPreviewDelay(settings.value.momentsVideoPreviewDelayed)
   previewEnterTimer = setTimeout(() => {
     previewEnterTimer = undefined
     void loadMomentPreview(moment, generation)
@@ -3045,10 +3156,12 @@ function handleMediaEnter(moment: DisplayMoment) {
 }
 
 async function loadMomentPreview(moment: DisplayMoment, generation: number) {
-  const isCurrentRequest = () => generation === previewRequestGeneration
-    && hoveredMediaId.value === moment.id && isMomentPreviewEnabled(moment)
-  if (!isCurrentRequest() || previewUrls[moment.id])
-    return
+  const isCurrentRequest = () =>
+    !document.hidden &&
+    generation === previewRequestGeneration &&
+    hoveredMediaId.value === moment.id &&
+    isMomentPreviewEnabled(moment)
+  if (!isCurrentRequest() || previewUrl.value) return
 
   try {
     if (moment.isLive && moment.roomId) {
@@ -3057,56 +3170,52 @@ async function loadMomentPreview(moment: DisplayMoment, generation: number) {
         platform: 'web',
         qn: 80,
       })
-      if (!isCurrentRequest())
-        return
+      if (!isCurrentRequest()) return
       if (res.code === 0 && res.data?.durl?.[0]?.url)
-        previewUrls[moment.id] = httpsUrl(res.data.durl[0].url)
+        applyMomentPreviewUrls(collectPreviewDurlUrls(res.data.durl[0]))
       return
     }
 
     const video = moment.forward?.video || moment
-    if (!video.bvid)
-      return
+    if (!video.bvid) return
 
     const cid = await getVideoCid(video.bvid)
-    if (!cid || !isCurrentRequest())
-      return
+    if (!cid || !isCurrentRequest()) return
 
-    const preview = await api.video.getVideoPreview({ bvid: video.bvid, cid })
-    if (
-      preview.code === 0
-      && preview.data?.durl?.[0]?.url
-      && isCurrentRequest()
-    ) {
-      previewUrls[moment.id] = httpsUrl(preview.data.durl[0].url)
+    loadPcPreview = async () => {
+      loadPcPreview = undefined
+      const failedUrls = [previewUrl.value, ...previewBackupUrls.value]
+      const urls = await fetchVideoPreviewUrls(video.bvid, cid, 'pc', failedUrls)
+      if (!isCurrentRequest()) return
+      if (urls.length) applyMomentPreviewUrls(urls)
+      else clearMomentPreview()
     }
-  }
-  catch {
+
+    const urls = await fetchVideoPreviewUrls(video.bvid, cid, 'html5')
+    if (!isCurrentRequest()) return
+    if (urls.length) applyMomentPreviewUrls(urls)
+    else await loadPcPreview()
+  } catch {
     // 预览加载失败时保留封面
   }
 }
 
 function handleMediaLeave(moment: DisplayMoment) {
-  if (activePreviewVideo?.id === moment.id && activePreviewVideo.element.matches(':fullscreen'))
-    return
-  if (hoveredMediaId.value !== moment.id)
-    return
-  hoveredMediaId.value = ''
-  cleanupLivePreviewPlayer()
-  // 悬停结束即释放预览地址，避免缓存堆积
-  if (previewUrls[moment.id])
-    delete previewUrls[moment.id]
+  if (hoveredMediaId.value === moment.id && !activePreviewVideo?.element.matches(':fullscreen'))
+    clearMomentPreview()
 }
 
 function openClassifiedLink(url: string, kind: MomentLinkKind, video?: DisplayForwardVideo) {
-  if (!url)
-    return
+  if (!url) return
 
-  if (kind === 'video' && video)
-    recordVideoVisit(video)
+  if (kind === 'video' && video) recordVideoVisit(video)
 
   const mode = resolveLinkOpenMode(kind)
-  if (kind === 'video' && mode === 'dialog' && window.innerWidth > DETAIL_DIALOG_MIN_WIDTH) {
+  if (
+    kind === 'video' &&
+    mode === 'dialog' &&
+    window.innerWidth > VIDEO_DIALOG_MIN_VIEWPORT_WIDTH
+  ) {
     // 转发视频和正文视频链接也使用播放器弹窗，不能回落到新标签页。
     openMomentDialog({
       id: url,
@@ -3147,81 +3256,126 @@ function openClassifiedLink(url: string, kind: MomentLinkKind, video?: DisplayFo
     return
   }
 
-  hoveredMediaId.value = ''
-  cleanupLivePreviewPlayer()
-  if (mode === 'background')
-    void openLinkInBackground(url)
-  else if (mode === 'currentTab')
-    window.open(url, '_top')
-  else
-    window.open(url, '_blank', 'noopener,noreferrer')
+  clearMomentPreview()
+  if (mode === 'background') void openLinkInBackground(url)
+  else if (mode === 'currentTab') window.open(url, '_top')
+  else window.open(url, '_blank', 'noopener,noreferrer')
 }
 
-function handleOpenLink(payload: { url: string, kind: MomentLinkKind, video?: DisplayForwardVideo }) {
+function handleOpenLink(payload: {
+  url: string
+  kind: MomentLinkKind
+  video?: DisplayForwardVideo
+}) {
   openClassifiedLink(payload.url, payload.kind || classifyMomentLink(payload.url), payload.video)
 }
 
 function bindPreviewVideo(el: Element | null, moment: DisplayMoment) {
   if (!(el instanceof HTMLVideoElement)) {
-    if (activePreviewVideo?.id === moment.id)
-      cleanupLivePreviewPlayer()
+    if (activePreviewVideo?.id === moment.id) cleanupLivePreviewPlayer()
     return
   }
-  const url = previewUrls[moment.id]
-  if (!url || hoveredMediaId.value !== moment.id)
-    return
+  const url = previewUrl.value
+  if (document.hidden || !url || hoveredMediaId.value !== moment.id) return
 
-  if (moment.isLive || url.includes('.flv') || url.includes('m3u8')) {
-    void setupStreamPreview(url, el, moment.id)
-  }
-  else {
-    if (activePreviewVideo?.element !== el) {
-      cleanupLivePreviewPlayer()
-    }
-    activePreviewVideo = { id: moment.id, element: el }
-    void el.play().catch(() => {})
-  }
+  void setupStreamPreview(url, el, moment.id)
 }
 
 function playPreview(event: Event) {
   const video = event.target as HTMLVideoElement
-  void video.play().catch(() => {})
+  if (!document.hidden && activePreviewVideo?.element === video) void video.play().catch(() => {})
+}
+
+/** 删除动态后就地移除卡片，不重新分配列。 */
+function removeMoment(moment: DisplayMoment) {
+  const keep = (item: DisplayMoment) => item.id !== moment.id
+  moments.value = moments.value.filter(keep)
+  momentColumns.value = momentColumns.value.map((column) => column.filter(keep))
+  releaseMomentState(new Set([moment.id]))
+  rebuildColumnMetrics()
+  updateVirtualColumns()
+}
+
+/** 屏蔽 UP 后就地移除该作者当前已加载的所有动态，保持滚动位置不变。 */
+function removeMomentsByAuthorMids(mids: ReadonlySet<string>) {
+  if (!mids.size) return
+  const removedIds = new Set<string>()
+  for (const item of moments.value) {
+    if (item.author.mid && mids.has(item.author.mid)) removedIds.add(item.id)
+  }
+  if (!removedIds.size) return
+  const keep = (item: DisplayMoment) => !removedIds.has(item.id)
+  moments.value = moments.value.filter(keep)
+  momentColumns.value = momentColumns.value.map((column) => column.filter(keep))
+  releaseMomentState(removedIds)
+  rebuildColumnMetrics()
+  updateVirtualColumns()
+}
+
+function updateMomentById(id: string, updater: (moment: DisplayMoment) => DisplayMoment) {
+  let updated: DisplayMoment | undefined
+  const nextMoments = moments.value.map((item) => {
+    if (item.id !== id) return item
+    updated = updater(item)
+    return updated
+  })
+  if (!updated) return
+  const replacement = updated
+  moments.value = nextMoments
+  momentColumns.value = momentColumns.value.map((column) =>
+    column.some((item) => item.id === id)
+      ? column.map((item) => (item.id === id ? replacement : item))
+      : column,
+  )
+  virtualColumns.value = virtualColumns.value.map((column) =>
+    column.items.some((item) => item.id === id)
+      ? {
+          ...column,
+          items: column.items.map((item) => (item.id === id ? replacement : item)),
+        }
+      : column,
+  )
+  if (selectedMoment.value?.id === id) selectedMoment.value = replacement
 }
 
 async function toggleMomentLike(moment: DisplayMoment) {
-  if (likingMomentIds.has(moment.id) || moment.isLikeDisabled)
-    return
+  if (likingMomentIds.has(moment.id) || moment.isLikeDisabled) return
 
   const previousLiked = moment.isLiked
   const previousCount = moment.likeCount
+  const nextLiked = !previousLiked
+  const nextCount = Math.max(0, previousCount + (nextLiked ? 1 : -1))
   const csrf = getCSRF()
   if (!csrf) {
     toast.warning(t('moments.login_to_like'))
     return
   }
 
-  moment.isLiked = !previousLiked
-  moment.likeCount = Math.max(0, previousCount + (moment.isLiked ? 1 : -1))
+  updateMomentById(moment.id, (item) => ({
+    ...item,
+    isLiked: nextLiked,
+    likeCount: nextCount,
+  }))
   likingMomentIds.add(moment.id)
 
   try {
     const response = await api.moment.setMomentLike({
       dyn_id_str: moment.id,
-      up: moment.isLiked ? 1 : 2,
+      up: nextLiked ? 1 : 2,
       spmid: '333.1369.0.0',
       from_spmid: '333.999.0.0',
       csrf,
     })
-    if (response.code !== 0)
-      throw new Error(response.message || t('moments.like_failed'))
-  }
-  catch (error) {
+    if (response.code !== 0) throw new Error(response.message || t('moments.like_failed'))
+  } catch (error) {
     // 请求失败时恢复接口返回前的状态，避免界面与服务端不一致
-    moment.isLiked = previousLiked
-    moment.likeCount = previousCount
+    updateMomentById(moment.id, (item) => ({
+      ...item,
+      isLiked: previousLiked,
+      likeCount: previousCount,
+    }))
     toast.error(error instanceof Error ? error.message : t('moments.like_failed_retry'))
-  }
-  finally {
+  } finally {
     likingMomentIds.delete(moment.id)
   }
 }
@@ -3229,8 +3383,7 @@ async function toggleMomentLike(moment: DisplayMoment) {
 async function toggleMomentReservation(moment: DisplayMoment) {
   const additional = moment.additional
   const reservationId = additional?.reservationId
-  if (!additional || !reservationId || reservationLoadingMomentIds.has(moment.id))
-    return
+  if (!additional || !reservationId || reservationLoadingMomentIds.has(moment.id)) return
 
   const csrf = getCSRF()
   if (!csrf) {
@@ -3246,121 +3399,518 @@ async function toggleMomentReservation(moment: DisplayMoment) {
       ? await api.moment.cancelMomentReservation({ sid: reservationId, csrf })
       : await api.moment.reserveMoment({ sid: reservationId, csrf })
     if (response.code !== 0)
-      throw new Error(response.message || (wasReserved ? t('moments.cancel_reserve_failed') : t('moments.reserve_failed')))
-
-    additional.isReserved = !wasReserved
-    if (typeof additional.reservationTotal === 'number') {
-      additional.reservationTotal = Math.max(
-        0,
-        additional.reservationTotal + (additional.isReserved ? 1 : -1),
+      throw new Error(
+        response.message ||
+          (wasReserved ? t('moments.cancel_reserve_failed') : t('moments.reserve_failed')),
       )
-    }
-    toast.success(additional.isReserved ? t('moments.reserve_succeeded') : t('moments.reserve_cancelled'))
-  }
-  catch (error) {
+
+    const nextReserved = !wasReserved
+    updateMomentById(moment.id, (item) => ({
+      ...item,
+      additional: item.additional
+        ? {
+            ...item.additional,
+            isReserved: nextReserved,
+            reservationTotal:
+              typeof item.additional.reservationTotal === 'number'
+                ? Math.max(0, item.additional.reservationTotal + (nextReserved ? 1 : -1))
+                : item.additional.reservationTotal,
+          }
+        : item.additional,
+    }))
+    toast.success(nextReserved ? t('moments.reserve_succeeded') : t('moments.reserve_cancelled'))
+  } catch (error) {
     toast.error(error instanceof Error ? error.message : t('moments.reserve_operation_failed'))
-  }
-  finally {
+  } finally {
     reservationLoadingMomentIds.delete(moment.id)
   }
 }
 
-function isWatchLaterLoading(target: WatchLaterTarget) {
-  const stateKey = getWatchLaterStateKey(target)
-  return Boolean(stateKey && watchLaterLoadingMomentIds.has(stateKey))
-}
-
 function handleDocumentVisibilityChange() {
+  if (document.hidden) {
+    clearMomentPreview()
+    cancelHeadTrim()
+    return
+  }
   // 动态接口不返回稍后再看状态；回到本页时按共享缓存的有效期重新比对
-  if (document.visibilityState === 'visible')
-    void ensureWatchLaterState()
+  void ensureWatchLaterState()
+  scheduleHeadTrim()
 }
 
-async function toggleMomentWatchLater(target: WatchLaterTarget) {
-  const stateKey = getWatchLaterStateKey(target)
-  if (!stateKey || watchLaterLoadingMomentIds.has(stateKey))
-    return
+async function resolveCurrentUserMid(): Promise<number> {
+  if (!topBarStore.isLogin) return 0
+  const currentMid = getCurrentMomentsAccountId()
+  if (currentMid) return currentMid
 
-  const csrf = getCSRF()
-  if (!csrf) {
-    toast.warning(t('moments.login_to_watch_later'))
-    return
-  }
-
-  watchLaterLoadingMomentIds.add(stateKey)
   try {
-    let aid = Number(target.aid || 0) || getWatchLaterAid(target) || 0
-    let bvid = target.bvid
-    if (!aid && !bvid && target.epid) {
-      const ids = await resolvePgcEpisodeVideoIds(target.epid)
-      aid = ids?.aid || 0
-      bvid = ids?.bvid
-    }
-
-    if (!aid && !bvid) {
-      toast.error(t('moments.watch_later_info_failed'))
-      return
-    }
-
-    const isAdded = isInWatchLater(target)
-    const response = isAdded
-      ? await api.watchlater.removeFromWatchLater({ aid, csrf })
-      : await api.watchlater.saveToWatchLater({ aid: aid || undefined, bvid, csrf })
-
-    if (response.code !== 0) {
-      toast.error(response.message)
-      return
-    }
-
-    markWatchLater({ ...target, aid: aid || target.aid, bvid }, !isAdded)
-    void topBarStore.syncWatchLaterState()
+    const response = await api.user.getUserInfo()
+    const navMid = Number(response?.code === 0 ? response?.data?.mid : 0)
+    return Number.isInteger(navMid) && navMid > 0 ? navMid : 0
+  } catch {
+    return 0
   }
-  catch (error) {
-    console.error('切换稍后再看状态失败:', error)
-    toast.error(error instanceof Error ? error.message : t('moments.watch_later_operation_failed'))
+}
+
+async function fetchGroupMemberMids(
+  tagid: number,
+  isCurrent: () => boolean,
+): Promise<{ mids: number[]; failed: boolean; loginRequired: boolean }> {
+  const cached = groupMemberMidsCache.get(tagid)
+  if (cached) return { mids: cached, failed: false, loginRequired: false }
+
+  const currentMid = await resolveCurrentUserMid()
+  if (!isCurrent()) return { mids: [], failed: false, loginRequired: false }
+  if (!currentMid) return { mids: [], failed: false, loginRequired: true }
+
+  const pageSize = 50
+  const maxPages = 100
+  const collected = new Set<number>()
+
+  try {
+    for (let page = 1; page <= maxPages; page += 1) {
+      const response = await api.user.getFollowingGroupMembers({
+        mid: String(currentMid),
+        tagid: String(tagid),
+        pn: page,
+        ps: pageSize,
+      })
+      if (!isCurrent()) return { mids: [], failed: false, loginRequired: false }
+      if (response?.code === -101) return { mids: [], failed: false, loginRequired: true }
+
+      if (response?.code === 0 && Array.isArray(response.data)) {
+        for (const item of response.data) {
+          const mid = Number(item?.mid || 0)
+          if (Number.isInteger(mid) && mid > 0) collected.add(mid)
+        }
+        if (response.data.length < pageSize) break
+        continue
+      }
+
+      // 特别关注分组（tagid=-10）在部分场景下可通过 /x/relation/special 兜底获取 UID 列表。
+      if (page === 1 && tagid === -10) {
+        const specialResponse = await api.user.getFollowingSpecial()
+        if (!isCurrent()) return { mids: [], failed: false, loginRequired: false }
+        if (specialResponse?.code === -101) return { mids: [], failed: false, loginRequired: true }
+        if (specialResponse?.code === 0 && Array.isArray(specialResponse.data)) {
+          for (const rawMid of specialResponse.data) {
+            const mid = Number(rawMid || 0)
+            if (Number.isInteger(mid) && mid > 0) collected.add(mid)
+          }
+          break
+        }
+      }
+
+      return { mids: [], failed: true, loginRequired: false }
+    }
+
+    const mids = Array.from(collected)
+    groupMemberMidsCache.set(tagid, mids)
+    return { mids, failed: false, loginRequired: false }
+  } catch (error) {
+    console.error(`[Moments] Failed to load members for group ${tagid}:`, error)
+    return { mids: [], failed: true, loginRequired: false }
   }
-  finally {
-    watchLaterLoadingMomentIds.delete(stateKey)
+}
+
+async function fetchSmallGroupMemberPage(
+  cursor: MomentsGroupMemberCursor,
+  requestType: MomentFilter,
+  isFirstPage: boolean,
+  isCurrent: () => boolean,
+): Promise<'ok' | 'failed' | 'login_required' | 'aborted'> {
+  try {
+    const response = (await api.moment.getMomentsByUp({
+      host_mid: String(cursor.mid),
+      type: requestType,
+      offset: cursor.offset || undefined,
+      update_baseline: cursor.updateBaseline || undefined,
+      page: cursor.page,
+      platform: 'web',
+      features: MOMENT_FEED_FEATURES,
+      web_location: '333.1365',
+    })) as MomentResult
+
+    if (!isCurrent()) return 'aborted'
+    if (response.code === -101) return 'login_required'
+    if (response.code !== 0 || !response.data) {
+      cursor.failed = true
+      return 'failed'
+    }
+
+    const pageItems = response.data.items || []
+    const newOffset = response.data.offset || ''
+    cursor.updateBaseline = response.data.update_baseline || ''
+    cursor.page += 1
+
+    const reachedEnd =
+      !response.data.has_more ||
+      !newOffset ||
+      newOffset === '0' ||
+      newOffset === cursor.offset ||
+      pageItems.length === 0
+
+    const pageTailTs = extractNonPinnedTailTs(pageItems, isFirstPage)
+    if (pageTailTs > 0) {
+      cursor.frontierTs =
+        cursor.frontierTs > 0 ? Math.min(cursor.frontierTs, pageTailTs) : pageTailTs
+    }
+
+    if (pageItems.length > 0) {
+      void recordUploaderLatestVideoTimes(collectVideoPublicationTimes(pageItems), 'moments-page')
+    }
+
+    let addedCount = 0
+    for (const item of pageItems) {
+      if (cursor.seenIds.has(item.id_str)) continue
+      const mapped = mapMoment(item)
+      if (!passesMomentSettings(mapped, '')) continue
+      const pubTs = Number(item.modules?.module_author?.pub_ts || mapped.publishedAt || 0)
+      cursor.seenIds.add(item.id_str)
+      cursor.buffer.push({
+        raw: item,
+        moment: mapped,
+        pubTs,
+        idStr: item.id_str,
+      })
+      addedCount += 1
+    }
+
+    if (addedCount > 0) {
+      cursor.buffer.sort(compareMomentCandidatesDesc)
+      cursor.consecutiveEmptyPages = 0
+    } else {
+      cursor.consecutiveEmptyPages += 1
+    }
+
+    if (
+      reachedEnd ||
+      cursor.consecutiveEmptyPages >= MOMENTS_SMALL_GROUP_MAX_EMPTY_PAGES_PER_MEMBER
+    ) {
+      cursor.hasMore = false
+    } else {
+      cursor.offset = newOffset
+    }
+
+    return 'ok'
+  } catch (error) {
+    if (!isCurrent()) return 'aborted'
+    console.error(`[Moments] Failed to load moments for group member ${cursor.mid}:`, error)
+    cursor.failed = true
+    return 'failed'
+  }
+}
+
+async function loadSmallGroupMomentsBatch(
+  requestType: MomentFilter,
+  isCurrent: () => boolean,
+): Promise<{ items: DisplayMoment[]; failed: boolean; exhausted: boolean; paused: boolean }> {
+  const state = groupAggregateState
+  const pagesFetchedThisLoad = new Map<number, number>()
+  let succeededRequests = 0
+  let failedRequests = 0
+  let loginRequired = false
+
+  const isAborted = () => !isCurrent() || loginRequired
+
+  const refillCursors = async (targets: MomentsGroupMemberCursor[]) => {
+    const eligible = targets.filter(
+      (cursor) =>
+        shouldRefillMomentsGroupCursor(cursor) &&
+        (pagesFetchedThisLoad.get(cursor.mid) ?? 0) <
+          MOMENTS_SMALL_GROUP_MAX_PAGES_PER_MEMBER_PER_LOAD,
+    )
+    if (!eligible.length) return
+
+    await runWithConcurrency(
+      eligible,
+      MOMENTS_SMALL_GROUP_REQUEST_CONCURRENCY,
+      async (cursor) => {
+        while (
+          !isAborted() &&
+          shouldRefillMomentsGroupCursor(cursor) &&
+          (pagesFetchedThisLoad.get(cursor.mid) ?? 0) <
+            MOMENTS_SMALL_GROUP_MAX_PAGES_PER_MEMBER_PER_LOAD
+        ) {
+          const isFirstPage = cursor.offset === ''
+          pagesFetchedThisLoad.set(cursor.mid, (pagesFetchedThisLoad.get(cursor.mid) ?? 0) + 1)
+          const status = await fetchSmallGroupMemberPage(
+            cursor,
+            requestType,
+            isFirstPage,
+            isCurrent,
+          )
+          if (status === 'login_required') {
+            loginRequired = true
+            return
+          }
+          if (status === 'aborted') return
+          if (status === 'failed') {
+            failedRequests += 1
+            return
+          }
+          succeededRequests += 1
+        }
+      },
+      isAborted,
+    )
+  }
+
+  await refillCursors(state.cursors)
+  if (isAborted()) return { items: [], failed: false, exhausted: loginRequired, paused: false }
+
+  const batchItems: DisplayMoment[] = []
+  while (batchItems.length < MOMENTS_SMALL_GROUP_BATCH_SIZE && !isAborted()) {
+    let bestCursor: MomentsGroupMemberCursor | null = null
+    for (const cursor of state.cursors) {
+      if (cursor.buffer.length === 0 || shouldRefillMomentsGroupCursor(cursor)) continue
+      if (
+        bestCursor === null ||
+        compareMomentCandidatesDesc(cursor.buffer[0], bestCursor.buffer[0]) < 0
+      ) {
+        bestCursor = cursor
+      }
+    }
+
+    if (!bestCursor) {
+      const canRefillMore = state.cursors.some(
+        (cursor) =>
+          shouldRefillMomentsGroupCursor(cursor) &&
+          (pagesFetchedThisLoad.get(cursor.mid) ?? 0) <
+            MOMENTS_SMALL_GROUP_MAX_PAGES_PER_MEMBER_PER_LOAD,
+      )
+      if (!canRefillMore) break
+      await refillCursors(state.cursors)
+      continue
+    }
+
+    const candidate = bestCursor.buffer.shift()!
+    if (!state.seenIds.has(candidate.moment.id)) {
+      state.seenIds.add(candidate.moment.id)
+      batchItems.push(candidate.moment)
+    }
+
+    if (
+      batchItems.length < MOMENTS_SMALL_GROUP_BATCH_SIZE &&
+      shouldRefillMomentsGroupCursor(bestCursor) &&
+      (pagesFetchedThisLoad.get(bestCursor.mid) ?? 0) <
+        MOMENTS_SMALL_GROUP_MAX_PAGES_PER_MEMBER_PER_LOAD
+    ) {
+      await refillCursors([bestCursor])
+    }
+  }
+
+  if (isAborted()) return { items: [], failed: false, exhausted: loginRequired, paused: false }
+
+  const allExhausted = state.cursors.every(
+    (cursor) => cursor.buffer.length === 0 && (!cursor.hasMore || cursor.failed),
+  )
+  const failed = failedRequests > 0 && succeededRequests === 0 && batchItems.length === 0
+  const paused =
+    !failed && !allExhausted && batchItems.length < MOMENTS_SMALL_GROUP_MIN_AUTO_LOAD_MORE_ITEMS
+
+  return { items: batchItems, failed, exhausted: allExhausted, paused }
+}
+
+async function loadLargeGroupMomentsBatch(
+  requestType: MomentFilter,
+  isCurrent: () => boolean,
+): Promise<{
+  items: DisplayMoment[]
+  failed: boolean
+  exhausted: boolean
+  paused: boolean
+  emptyScanCount: number
+}> {
+  const state = groupAggregateState
+  let tempOffset = state.allFeedOffset || undefined
+  let fetchedPages = 0
+  let rawScannedInBatch = 0
+  let rawSinceLastMatch = 0
+  const batchItems: DisplayMoment[] = []
+  let reachedEnd = false
+  let paused = false
+
+  while (
+    batchItems.length < MOMENTS_LARGE_GROUP_TARGET_ITEMS_PER_LOAD &&
+    fetchedPages < MOMENTS_LARGE_GROUP_MAX_PAGES_PER_LOAD
+  ) {
+    fetchedPages += 1
+    const response = (await api.moment.getMoments({
+      type: requestType,
+      offset: tempOffset,
+      update_baseline: state.allFeedUpdateBaseline || undefined,
+      features: MOMENT_FEED_FEATURES,
+    })) as MomentResult
+
+    if (!isCurrent()) {
+      return { items: [], failed: false, exhausted: false, paused: false, emptyScanCount: 0 }
+    }
+    if (response.code === -101) {
+      return {
+        items: batchItems,
+        failed: false,
+        exhausted: true,
+        paused: false,
+        emptyScanCount: 0,
+      }
+    }
+    if (response.code !== 0 || !response.data) {
+      return {
+        items: batchItems,
+        failed: batchItems.length === 0,
+        exhausted: false,
+        paused: false,
+        emptyScanCount: 0,
+      }
+    }
+
+    const pageItems = response.data.items || []
+    const newOffset = response.data.offset || ''
+    state.allFeedUpdateBaseline = response.data.update_baseline || ''
+    rawScannedInBatch += pageItems.length
+
+    reachedEnd =
+      !response.data.has_more ||
+      !newOffset ||
+      newOffset === '0' ||
+      newOffset === tempOffset ||
+      pageItems.length === 0
+
+    if (pageItems.length > 0) {
+      void recordUploaderLatestVideoTimes(collectVideoPublicationTimes(pageItems), 'moments-page')
+    }
+
+    let matchedOnPage = 0
+    for (const item of pageItems) {
+      if (!momentBelongsToGroup(item, state.memberMids)) continue
+      if (state.seenIds.has(item.id_str)) continue
+      const mapped = mapMoment(item)
+      if (!passesMomentSettings(mapped, '')) continue
+      state.seenIds.add(mapped.id)
+      batchItems.push(mapped)
+      matchedOnPage += 1
+    }
+
+    if (matchedOnPage > 0) rawSinceLastMatch = 0
+    else rawSinceLastMatch += pageItems.length
+
+    if (reachedEnd) break
+
+    tempOffset = newOffset
+    state.allFeedOffset = newOffset
+
+    // 大分组空扫保护：累计扫描原始动态达到 50 条仍未命中该分组任何动态时立即停止，
+    // 暂停自动加载并交由用户手动继续查找更早动态。
+    if (rawSinceLastMatch >= MOMENTS_LARGE_GROUP_MAX_EMPTY_RAW_ITEMS) {
+      paused = true
+      break
+    }
+  }
+
+  if (!reachedEnd && batchItems.length < MOMENTS_LARGE_GROUP_TARGET_ITEMS_PER_LOAD) {
+    paused = true
+  }
+
+  return {
+    items: batchItems,
+    failed: false,
+    exhausted: reachedEnd,
+    paused,
+    emptyScanCount: batchItems.length === 0 ? rawScannedInBatch : 0,
+  }
+}
+
+async function syncPinnedGroupNames() {
+  const account = getCurrentMomentsAccountId()
+  if (account === undefined || !visiblePinnedGroups.value.length) return
+  const token = ++pinnedGroupsSyncToken
+  try {
+    const response = (await api.user.getFollowingGroups()) as FollowingGroupsResult
+    if (
+      token !== pinnedGroupsSyncToken ||
+      account !== getCurrentMomentsAccountId() ||
+      response.code !== 0 ||
+      !Array.isArray(response.data)
+    )
+      return
+    const nameById = new Map(response.data.map((group) => [group.tagid, group.name]))
+    let changed = false
+    const next = momentsPinnedGroups.value.map((group) => {
+      const latestName = nameById.get(group.tagid)
+      if (latestName && latestName !== group.name) {
+        changed = true
+        return { ...group, name: latestName }
+      }
+      return group
+    })
+    if (changed) momentsPinnedGroups.value = next
+  } catch {
+    // 分组名称同步失败时沿用本地缓存名称
   }
 }
 
 async function loadMoments(reset = false, autoFillDepth = 0, manualPaging = false) {
-  // “想看”或低保留率类型过滤开启时只允许按钮触发后续批次，避免滚动自动连刷。
-  if (!reset && requiresManualMomentPaging() && !manualPaging)
-    return
-  if ((!reset && isLoading.value) || (!reset && noMoreContent.value))
-    return
+  const requestAccountId = getCurrentMomentsAccountId()
+  if (feedAccountId.value !== requestAccountId) {
+    reset = true
+    if (feedAccountId.value !== undefined) {
+      closeMomentDetail()
+      resetMomentsScroll()
+    }
+    feedAccountId.value = requestAccountId
+    // 请求入口也要处理 Cookie 先于顶栏变化的情况，旧分组与 Portal 不能沿用。
+    portalRequestToken++
+    pinnedGroupsSyncToken++
+    groupMemberMidsCache.clear()
+    clearMomentsPortalState()
+    clearSidebarLiveState()
+    isPortalLoading.value = false
+    pendingLastSeenIds = null
+    skipLastSeenOnce = false
+    selectedHostMid.value = ''
+    selectedGroupId.value = null
+    reloadMomentsSidebar()
+  }
+  // 低保留率类型过滤或分组空扫保护触发时，只允许按钮触发后续批次，避免滚动自动连刷。
+  if (!reset && requiresManualMomentPaging() && !manualPaging) return
+  if ((!reset && isLoading.value) || (!reset && noMoreContent.value)) return
 
   if (reset) {
     feedRequestToken += 1
-    wantedFeedBuffer = undefined
     moments.value = []
     momentColumns.value = []
     columnMetrics = []
     cardMetricPositions.clear()
     virtualColumns.value = []
-    Object.keys(cardHeights).forEach(key => delete cardHeights[key])
-    Object.keys(previewUrls).forEach(key => delete previewUrls[key])
-    Object.keys(coverRatios).forEach(key => delete coverRatios[key])
+    Object.keys(cardHeights).forEach((key) => delete cardHeights[key])
+    Object.keys(coverRatios).forEach((key) => delete coverRatios[key])
     readyCardIds.clear()
     enteringCardIds.clear()
     revealedCardIds.clear()
-    cardEnterTimers.forEach(timer => clearTimeout(timer))
+    cardEnterTimers.forEach((timer) => clearTimeout(timer))
     cardEnterTimers.clear()
     settledHeights.clear()
-    visibleMomentIds.clear()
     likingMomentIds.clear()
-    cleanupLivePreviewPlayer()
-    hoveredMediaId.value = ''
+    expandedPanelMomentIds.clear()
+    clearMomentPreview()
     isInitialLoading.value = true
     hasFeedScrollSinceReset = false
+    scrollIntent.reset()
     filterScanRawCount.value = 0
     filterScanKeptCount.value = 0
+    groupLoadMorePaused.value = false
+    groupEmptyScanCount.value = 0
+    groupLoadFailed.value = false
+    groupAggregateStrategy.value = 'empty'
+    groupAggregateState = createMomentsGroupAggregateState()
   }
   const requestToken = feedRequestToken
   const requestType = activeMomentFilter.value
-  const requestGroup = activeMomentGroup.value
   const requestHostMid = selectedHostMid.value
+  const requestGroupId = selectedGroupId.value
+  const isCurrent = () =>
+    isFeedRequestCurrent(requestToken, requestType, requestHostMid, requestGroupId) &&
+    requestAccountId === getCurrentMomentsAccountId()
   let pageApplied = false
   let preservedPaginationScrollTop: number | null = null
   isLoading.value = true
@@ -3369,40 +3919,209 @@ async function loadMoments(reset = false, autoFillDepth = 0, manualPaging = fals
     updateBaseline.value = ''
     momentsFeedPage.value = 1
     noMoreContent.value = false
+    unreadMomentIds.value = []
+    hasNewerMoments.value = false
+    isLoadingNewerMoments.value = false
+    isLoadingLiveNewMoments.value = false
+    hasSyncedHeadRead.value = false
+    liveNewMomentsPendingRetry.value = false
+    newestLoadedMomentId.value = ''
+    isLastSeenSession = false
+    prependedCardIds.clear()
+    cancelHeadTrim()
+    columnHeadOffsets = []
+    hasTrimmedHead.value = false
+    isNearTrimmedHead.value = false
   }
 
   try {
-    let rawItems: DataItem[] = []
-    let cachedBatch: DisplayMoment[] | undefined
-    let hasMore = false
-    let nextOffset = ''
-    let nextUpdateBaseline = ''
+    if (requestGroupId !== null) {
+      groupLoadMorePaused.value = false
+      groupLoadFailed.value = false
 
-    if (requestHostMid) {
-      // 按 UP 主筛选：走 feed/all + host_mid，不写入全局全部动态缓存
-      let nextPage = momentsFeedPage.value
-      if (hasActiveMomentFilters()) {
-        let scanOffset = offset.value
-        let scanUpdateBaseline = updateBaseline.value
-        let canContinue = true
-        const scanned: DataItem[] = []
+      if (reset) {
+        const memberResult = await fetchGroupMemberMids(requestGroupId, isCurrent)
+        if (!isCurrent()) return
+        if (memberResult.loginRequired) {
+          noMoreContent.value = true
+          pageApplied = true
+          return
+        }
+        if (memberResult.failed) {
+          groupLoadFailed.value = true
+          noMoreContent.value = true
+          pageApplied = true
+          return
+        }
 
-        let requestPages = 0
-        while (canContinue && requestPages < FILTERED_MAX_REQUEST_PAGES) {
-          const response = await api.moment.getMomentsByUp({
+        const activeMemberMids = memberResult.mids.filter(
+          (mid) => !blockedMomentUserMids.value.has(String(mid)),
+        )
+        groupAggregateState = createMomentsGroupAggregateState()
+        groupAggregateState.groupId = requestGroupId
+        groupAggregateState.memberMids = new Set(activeMemberMids)
+
+        if (activeMemberMids.length === 0) {
+          groupAggregateState.strategy = 'empty'
+          groupAggregateStrategy.value = 'empty'
+          noMoreContent.value = true
+          pageApplied = true
+          return
+        }
+
+        if (activeMemberMids.length <= MOMENTS_SMALL_GROUP_MEMBER_THRESHOLD) {
+          groupAggregateState.strategy = 'small'
+          groupAggregateStrategy.value = 'small'
+          groupAggregateState.cursors = activeMemberMids.map((mid) =>
+            createMomentsGroupMemberCursor(mid),
+          )
+        } else {
+          groupAggregateState.strategy = 'large'
+          groupAggregateStrategy.value = 'large'
+        }
+      }
+
+      if (groupAggregateState.groupId !== requestGroupId) return
+
+      if (groupAggregateState.strategy === 'empty') {
+        noMoreContent.value = true
+        pageApplied = true
+        return
+      }
+
+      const result =
+        groupAggregateState.strategy === 'small'
+          ? { ...(await loadSmallGroupMomentsBatch(requestType, isCurrent)), emptyScanCount: 0 }
+          : await loadLargeGroupMomentsBatch(requestType, isCurrent)
+      if (!isCurrent()) return
+      if (!reset) {
+        preservedPaginationScrollTop = scrollViewportRef.value?.scrollTop ?? null
+        suppressBottomRebalanceUntil = Date.now() + 1500
+      }
+      if (result.items.length > 0) {
+        groupEmptyScanCount.value = 0
+        appendMoments(result.items)
+      } else if (result.emptyScanCount > 0) {
+        groupEmptyScanCount.value += result.emptyScanCount
+      }
+
+      if (reset) {
+        await nextTick()
+        if (!isCurrent()) return
+        await new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+        )
+        if (!isCurrent()) return
+      }
+      groupLoadFailed.value = result.failed
+      groupLoadMorePaused.value = result.paused
+      noMoreContent.value = result.exhausted || (result.failed && moments.value.length === 0)
+      pageApplied = true
+    } else {
+      let rawItems: DataItem[] = []
+      let hasMore = false
+      let nextOffset = ''
+      let nextUpdateBaseline = ''
+
+      if (reset && canLocateLastSeen(requestType, requestHostMid, requestGroupId)) {
+        // 先取未读 ID 再请求列表：首页请求会推进服务端已读位置，之后就拿不到分界点了
+        const reusedIds = pendingLastSeenIds
+        const useLastSeen =
+          Boolean(reusedIds) || (settings.value.momentsStartFromLastSeen && !skipLastSeenOnce)
+        skipLastSeenOnce = false
+        pendingLastSeenIds = null
+        const unreadIds =
+          reusedIds ??
+          (await resolveUnreadMomentIdsForAccount(requestAccountId, isCurrent)).unreadIds
+        if (!isCurrent()) return
+        unreadMomentIds.value = unreadIds || []
+        if (useLastSeen && unreadMomentIds.value.length > MOMENTS_LAST_SEEN_MIN_UNREAD) {
+          offset.value = getLastSeenStartOffset(unreadMomentIds.value, MOMENTS_LAST_SEEN_CONTEXT)
+          isLastSeenSession = Boolean(offset.value)
+          hasNewerMoments.value = isLastSeenSession
+        }
+      }
+
+      if (requestHostMid) {
+        // 按 UP 主筛选：走 feed/all + host_mid
+        let nextPage = momentsFeedPage.value
+        if (hasActiveMomentFilters(requestHostMid)) {
+          let scanOffset = offset.value
+          let scanUpdateBaseline = updateBaseline.value
+          let canContinue = true
+          const scanned: DataItem[] = []
+
+          let requestPages = 0
+          while (canContinue && requestPages < FILTERED_MAX_REQUEST_PAGES) {
+            const response = (await api.moment.getMomentsByUp({
+              host_mid: requestHostMid,
+              type: requestType,
+              offset: scanOffset || undefined,
+              update_baseline: scanUpdateBaseline || undefined,
+              page: nextPage,
+              platform: 'web',
+              features: MOMENT_FEED_FEATURES,
+              web_location: '333.1365',
+            })) as MomentResult
+            if (!isCurrent() || response.code !== 0) {
+              return
+            }
+
+            const pageItems = response.data?.items || []
+            scanned.push(...pageItems)
+            requestPages += 1
+            const responseOffset = response.data?.offset || ''
+            scanUpdateBaseline = response.data?.update_baseline || ''
+            canContinue =
+              Boolean(response.data?.has_more) &&
+              pageItems.length > 0 &&
+              responseOffset !== scanOffset
+            scanOffset = responseOffset
+            nextPage += 1
+          }
+
+          rawItems = scanned
+          hasMore = canContinue
+          nextOffset = scanOffset
+          nextUpdateBaseline = scanUpdateBaseline
+        } else {
+          const response = (await api.moment.getMomentsByUp({
             host_mid: requestHostMid,
             type: requestType,
-            offset: scanOffset || undefined,
-            update_baseline: scanUpdateBaseline || undefined,
+            offset: offset.value || undefined,
+            update_baseline: updateBaseline.value || undefined,
             page: nextPage,
             platform: 'web',
             features: MOMENT_FEED_FEATURES,
             web_location: '333.1365',
-          }) as MomentResult
-          if (
-            !isFeedRequestCurrent(requestToken, requestType, requestGroup, requestHostMid)
-            || response.code !== 0
-          ) {
+          })) as MomentResult
+          if (!isCurrent() || response.code !== 0) {
+            return
+          }
+          rawItems = response.data?.items || []
+          nextOffset = response.data?.offset || ''
+          hasMore =
+            Boolean(response.data?.has_more) && rawItems.length > 0 && nextOffset !== offset.value
+          nextUpdateBaseline = response.data?.update_baseline || ''
+          nextPage += 1
+        }
+        momentsFeedPage.value = nextPage
+      } else if (hasActiveMomentFilters(requestHostMid)) {
+        // 过滤开启：单次最多请求两页原始动态，再交给本地过滤
+        let scanOffset = offset.value
+        let scanUpdateBaseline = updateBaseline.value
+        let canContinue = true
+        const scanned: DataItem[] = []
+        let requestPages = 0
+
+        while (canContinue && requestPages < FILTERED_MAX_REQUEST_PAGES) {
+          const response = (await api.moment.getMoments({
+            type: requestType,
+            offset: scanOffset || undefined,
+            update_baseline: scanUpdateBaseline || undefined,
+            features: MOMENT_FEED_FEATURES,
+          })) as MomentResult
+          if (!isCurrent() || response.code !== 0) {
             return
           }
 
@@ -3411,412 +4130,329 @@ async function loadMoments(reset = false, autoFillDepth = 0, manualPaging = fals
           requestPages += 1
           const responseOffset = response.data?.offset || ''
           scanUpdateBaseline = response.data?.update_baseline || ''
-          canContinue = Boolean(response.data?.has_more)
-            && pageItems.length > 0
-            && responseOffset !== scanOffset
+          canContinue =
+            Boolean(response.data?.has_more) &&
+            pageItems.length > 0 &&
+            responseOffset !== scanOffset
           scanOffset = responseOffset
-          nextPage += 1
         }
 
+        // 以整页推进 offset，本批原始条数取决于服务端单页大小
         rawItems = scanned
         hasMore = canContinue
         nextOffset = scanOffset
         nextUpdateBaseline = scanUpdateBaseline
-      }
-      else {
-        const response = await api.moment.getMomentsByUp({
-          host_mid: requestHostMid,
+      } else {
+        const response = (await api.moment.getMoments({
           type: requestType,
           offset: offset.value || undefined,
           update_baseline: updateBaseline.value || undefined,
-          page: nextPage,
-          platform: 'web',
           features: MOMENT_FEED_FEATURES,
-          web_location: '333.1365',
-        }) as MomentResult
-        if (
-          !isFeedRequestCurrent(requestToken, requestType, requestGroup, requestHostMid)
-          || response.code !== 0
-        ) {
+        })) as MomentResult
+        if (!isCurrent() || response.code !== 0) {
           return
         }
         rawItems = response.data?.items || []
         nextOffset = response.data?.offset || ''
-        hasMore = Boolean(response.data?.has_more) && rawItems.length > 0 && nextOffset !== offset.value
+        hasMore =
+          Boolean(response.data?.has_more) && rawItems.length > 0 && nextOffset !== offset.value
         nextUpdateBaseline = response.data?.update_baseline || ''
-        nextPage += 1
-      }
-      momentsFeedPage.value = nextPage
-    }
-    else if (requestGroup === 'wanted') {
-      await momentsFeedCacheReady
-      if (!isFeedRequestCurrent(requestToken, requestType, requestGroup, requestHostMid))
-        return
-      // 类型过滤开启时，首批缓存刷新与后续填充共用两页请求预算。
-      const maxRequestPages = hasActiveMomentFilters() ? FILTERED_MAX_REQUEST_PAGES : Infinity
-      let requestPages = 0
-      let cacheEntry = wantedFeedBuffer ?? getValidMomentsCache(requestType) ?? {
-        items: [],
-        offset: '',
-        updateBaseline: '',
-        hasMore: true,
-        updatedAt: Date.now(),
       }
 
-      if (!momentsWantedUsers.value.length) {
-        wantedFeedBuffer = undefined
-        cachedBatch = []
-      }
-      else {
-        let cacheChanged = false
-        if (reset) {
-          const existingCache = cacheEntry
-          const existingIds = new Set(existingCache.items.map(moment => moment.id))
-          const freshItems: DisplayMoment[] = []
-          let scanOffset = ''
-          let scanUpdateBaseline = ''
-          let canContinue = true
-          let reachedCache = false
-
-          while (
-            canContinue
-            && freshItems.length < WANTED_SCAN_LIMIT
-            && !reachedCache
-            && requestPages < maxRequestPages
-          ) {
-            const response = await api.moment.getMoments({
-              type: requestType,
-              offset: scanOffset || undefined,
-              update_baseline: scanUpdateBaseline || undefined,
-              features: MOMENT_FEED_FEATURES,
-            }) as MomentResult
-            if (
-              !isFeedRequestCurrent(requestToken, requestType, requestGroup, requestHostMid)
-              || response.code !== 0
-            ) {
-              return
-            }
-
-            const pageItems = (response.data?.items || []).map(mapMoment)
-            requestPages += 1
-            reachedCache = pageItems.some(moment => existingIds.has(moment.id))
-            freshItems.push(...pageItems)
-            const responseOffset = response.data?.offset || ''
-            scanUpdateBaseline = response.data?.update_baseline || ''
-            canContinue = Boolean(response.data?.has_more)
-              && pageItems.length > 0
-              && responseOffset !== scanOffset
-            scanOffset = responseOffset
-          }
-
-          cacheEntry = reachedCache
-            ? {
-                ...existingCache,
-                items: mergeCachedMoments(freshItems, existingCache.items),
-              }
-            : {
-                items: mergeCachedMoments(freshItems, []),
-                offset: scanOffset,
-                updateBaseline: scanUpdateBaseline,
-                hasMore: canContinue,
-                updatedAt: Date.now(),
-                continuation: canContinue && existingCache.items.length
-                  ? {
-                      items: existingCache.items,
-                      offset: existingCache.offset,
-                      updateBaseline: existingCache.updateBaseline,
-                      hasMore: existingCache.hasMore,
-                    }
-                  : undefined,
-              }
-          cacheChanged = true
-        }
-
-        const batchEnd = WANTED_SCAN_LIMIT
-        while (
-          cacheEntry.items.length < batchEnd
-          && cacheEntry.hasMore
-          && requestPages < maxRequestPages
-        ) {
-          const response = await api.moment.getMoments({
-            type: requestType,
-            offset: cacheEntry.offset || undefined,
-            update_baseline: cacheEntry.updateBaseline || undefined,
-            features: MOMENT_FEED_FEATURES,
-          }) as MomentResult
-          if (
-            !isFeedRequestCurrent(requestToken, requestType, requestGroup, requestHostMid)
-            || response.code !== 0
-          ) {
-            return
-          }
-
-          const pageItems = (response.data?.items || []).map(mapMoment)
-          requestPages += 1
-          const responseOffset = response.data?.offset || ''
-          const continuationIds = new Set(cacheEntry.continuation?.items.map(moment => moment.id) || [])
-          const reachesContinuation = pageItems.some(moment => continuationIds.has(moment.id))
-          if (reachesContinuation && cacheEntry.continuation) {
-            cacheEntry = {
-              items: mergeCachedMoments(
-                cacheEntry.items,
-                mergeCachedMoments(pageItems, cacheEntry.continuation.items),
-              ),
-              offset: cacheEntry.continuation.offset,
-              updateBaseline: cacheEntry.continuation.updateBaseline,
-              hasMore: cacheEntry.continuation.hasMore,
-              updatedAt: Date.now(),
-            }
-          }
-          else {
-            cacheEntry = {
-              items: mergeCachedMoments(cacheEntry.items, pageItems),
-              offset: responseOffset,
-              updateBaseline: response.data?.update_baseline || '',
-              hasMore: Boolean(response.data?.has_more)
-                && pageItems.length > 0
-                && responseOffset !== cacheEntry.offset,
-              updatedAt: Date.now(),
-              continuation: response.data?.has_more && pageItems.length > 0 && responseOffset !== cacheEntry.offset
-                ? cacheEntry.continuation
-                : undefined,
-            }
-          }
-          cacheChanged = true
-          if (reachesContinuation)
-            break
-        }
-
-        if (cacheChanged)
-          saveMomentsCache(requestType, cacheEntry)
-        // 连续缓存可一次全部展示；存在缺口时仍按 API 原始条数每批推进 100 条。
-        const displayEnd = cacheEntry.continuation ? batchEnd : cacheEntry.items.length
-        cachedBatch = cacheEntry.items.slice(0, displayEnd)
-        wantedFeedBuffer = {
-          ...cacheEntry,
-          items: cacheEntry.items.slice(cachedBatch.length),
-        }
-        nextOffset = cacheEntry.offset
-        nextUpdateBaseline = cacheEntry.updateBaseline
-        hasMore = wantedFeedBuffer.items.length > 0 || cacheEntry.hasMore
-      }
-    }
-    else if (hasActiveMomentFilters()) {
-      // 过滤开启：单次最多请求两页原始动态，再交给本地过滤
-      let scanOffset = offset.value
-      let scanUpdateBaseline = updateBaseline.value
-      let canContinue = true
-      const scanned: DataItem[] = []
-      let requestPages = 0
-
-      while (canContinue && requestPages < FILTERED_MAX_REQUEST_PAGES) {
-        const response = await api.moment.getMoments({
-          type: requestType,
-          offset: scanOffset || undefined,
-          update_baseline: scanUpdateBaseline || undefined,
-          features: MOMENT_FEED_FEATURES,
-        }) as MomentResult
-        if (
-          !isFeedRequestCurrent(requestToken, requestType, requestGroup, requestHostMid)
-          || response.code !== 0
-        ) {
-          return
-        }
-
-        const pageItems = response.data?.items || []
-        scanned.push(...pageItems)
-        requestPages += 1
-        const responseOffset = response.data?.offset || ''
-        scanUpdateBaseline = response.data?.update_baseline || ''
-        canContinue = Boolean(response.data?.has_more)
-          && pageItems.length > 0
-          && responseOffset !== scanOffset
-        scanOffset = responseOffset
-      }
-
-      // 以整页推进 offset，本批原始条数取决于服务端单页大小
-      rawItems = scanned
-      hasMore = canContinue
-      nextOffset = scanOffset
-      nextUpdateBaseline = scanUpdateBaseline
-    }
-    else {
-      const response = await api.moment.getMoments({
-        type: requestType,
-        offset: offset.value || undefined,
-        update_baseline: updateBaseline.value || undefined,
-        features: MOMENT_FEED_FEATURES,
-      }) as MomentResult
-      if (
-        !isFeedRequestCurrent(requestToken, requestType, requestGroup, requestHostMid)
-        || response.code !== 0
-      ) {
-        return
-      }
-      rawItems = response.data?.items || []
-      nextOffset = response.data?.offset || ''
-      hasMore = Boolean(response.data?.has_more) && rawItems.length > 0 && nextOffset !== offset.value
-      nextUpdateBaseline = response.data?.update_baseline || ''
-    }
-
-    const normalizedItems = cachedBatch ?? rawItems.map(mapMoment)
-    void recordUploaderLatestVideoTimes(
-      [
-        ...collectVideoPublicationTimes(rawItems),
-        ...normalizedItems
-          .filter(moment => moment.isVideo && !moment.isForward)
-          .map(moment => ({
-            mid: moment.author.mid,
-            time: moment.publishedAt * 1000,
-          })),
-      ],
-      'moments-page',
-    )
-    // 按 UP 主请求不写入全局全部动态缓存
-    if (requestGroup === 'all' && !requestHostMid) {
-      cacheRegularMomentPage(
-        requestType,
-        normalizedItems,
-        nextOffset,
-        nextUpdateBaseline,
-        hasMore,
-        reset,
+      const normalizedItems = rawItems.map(mapMoment)
+      if (reset && rawItems[0]?.id_str) newestLoadedMomentId.value = rawItems[0].id_str
+      void recordUploaderLatestVideoTimes(
+        [
+          ...collectVideoPublicationTimes(rawItems),
+          ...normalizedItems
+            .filter((moment) => moment.isVideo && !moment.isForward && Boolean(moment.author.mid))
+            .map((moment) => ({
+              mid: moment.author.mid,
+              time: moment.publishedAt * 1000,
+            })),
+        ],
+        'moments-page',
       )
-    }
-    const items = normalizedItems
-      .filter(moment => requestGroup !== 'wanted' || wantedUserMids.value.has(moment.author.mid))
-      .filter(moment => requestGroup !== 'wanted' || matchesMomentFilter(moment))
-      .filter(passesMomentSettings)
-      .sort((a, b) => b.publishedAt - a.publishedAt)
-    if (!isFeedRequestCurrent(requestToken, requestType, requestGroup, requestHostMid)) {
-      return
-    }
-    filterScanRawCount.value += normalizedItems.length
-    filterScanKeptCount.value += items.length
-    if (!reset)
-      preservedPaginationScrollTop = scrollViewportRef.value?.scrollTop ?? null
-    if (!reset)
-      suppressBottomRebalanceUntil = Date.now() + 1500
-    appendMoments(items)
-    if (reset) {
-      await nextTick()
-      await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
-    }
+      const items = normalizedItems
+        .filter((moment) => passesMomentSettings(moment, requestHostMid))
+        .sort((a, b) => b.publishedAt - a.publishedAt)
+      if (!isCurrent()) {
+        return
+      }
+      filterScanRawCount.value += normalizedItems.length
+      filterScanKeptCount.value += items.length
+      if (!reset) preservedPaginationScrollTop = scrollViewportRef.value?.scrollTop ?? null
+      if (!reset) suppressBottomRebalanceUntil = Date.now() + 1500
+      appendMoments(items)
+      if (reset) {
+        await nextTick()
+        await new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+        )
+      }
 
-    offset.value = nextOffset
-    updateBaseline.value = nextUpdateBaseline
-    noMoreContent.value = !hasMore
-    pageApplied = true
-  }
-  finally {
-    if (isFeedRequestCurrent(requestToken, requestType, requestGroup, requestHostMid)) {
+      if (!isCurrent()) return
+      offset.value = nextOffset
+      updateBaseline.value = nextUpdateBaseline
+      noMoreContent.value = !hasMore
+      pageApplied = true
+    }
+  } finally {
+    if (requestToken === feedRequestToken) {
       isLoading.value = false
       isInitialLoading.value = false
     }
   }
 
-  if (
-    preservedPaginationScrollTop !== null
-    && isFeedRequestCurrent(requestToken, requestType, requestGroup, requestHostMid)
-  ) {
+  if (preservedPaginationScrollTop !== null && isCurrent()) {
     // 等卡片、虚拟 spacer 和底部加载提示完成更新后，恢复分页前的滚动位置
-    await nextTick()
-    updateVirtualColumns()
-    await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
-    const viewport = scrollViewportRef.value
-    if (viewport)
-      viewport.scrollTop = preservedPaginationScrollTop
+    pendingPaginationScrollRestores += 1
+    try {
+      await nextTick()
+      if (!isCurrent()) return
+      updateVirtualColumns()
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      )
+      const viewport = scrollViewportRef.value
+      if (viewport && isCurrent() && viewport.scrollTop !== preservedPaginationScrollTop) {
+        scrollIntent.reset()
+        viewport.scrollTop = preservedPaginationScrollTop
+      }
+    } finally {
+      pendingPaginationScrollRestores -= 1
+    }
+  }
+
+  // 定位到上次看到的位置后先向上预取一批（保留 offset，不提前推进服务端已读位）；
+  // 若本次直接请求了无 offset 首页，服务端已推到最新，同步清除发起请求时对应账号的本地已看游标。
+  if (pageApplied && reset && isCurrent()) {
+    if (hasNewerMoments.value) {
+      await nextTick()
+      if (isCurrent()) void loadNewerMoments({ allowReachTop: false })
+    } else if (
+      canLocateLastSeen(requestType, requestHostMid, requestGroupId) &&
+      requestAccountId &&
+      requestAccountId === getCurrentMomentsAccountId()
+    ) {
+      hasSyncedHeadRead.value = true
+      topBarStore.markMomentsHeadRead(requestAccountId)
+    }
   }
 
   // 仅首屏在内容未填满视口时再补 1 页；滚动加载不再连环请求
   if (
-    !pageApplied
-    || !reset
-    || noMoreContent.value
-    || requiresManualMomentPaging()
-    || autoFillDepth >= MAX_POST_LOAD_AUTOFILL_PAGES
-    || !isFeedRequestCurrent(requestToken, requestType, requestGroup, requestHostMid)
+    !pageApplied ||
+    !reset ||
+    noMoreContent.value ||
+    requiresManualMomentPaging() ||
+    autoFillDepth >= MAX_POST_LOAD_AUTOFILL_PAGES ||
+    !isCurrent()
   ) {
     return
   }
 
   await nextTick()
+  if (!isCurrent()) return
   updateVirtualColumns()
-  await new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
+  await new Promise<void>((resolve) =>
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+  )
+  if (!isCurrent()) return
   const viewport = scrollViewportRef.value
-  if (!viewport)
-    return
+  if (!viewport) return
   const distanceFromBottom = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight
-  if (distanceFromBottom <= 240)
-    void loadMoments(false, autoFillDepth + 1)
+  if (distanceFromBottom <= 240) void loadMoments(false, autoFillDepth + 1)
 }
 
 function clearMomentsPortalState() {
+  portalAccountId = undefined
   portalUser.value = null
   portalLiveUsers.value = []
-  portalLiveCount.value = 0
+  portalLiveCount.value = undefined
   portalUpList.value = []
 }
 
 async function loadMomentsPortal() {
   const requestToken = ++portalRequestToken
-  isPortalLoading.value = true
-  try {
-    const response = await api.moment.getMomentsPortal() as MomentsPortalResult
-    if (requestToken !== portalRequestToken)
-      return
+  const account = getCurrentMomentsAccountId()
+  // 刷新期间保留同账号缓存，瞬态失败不改变导航。成功的空结果则正常覆盖旧列表。
+  if (account === undefined || account !== portalAccountId) clearMomentsPortalState()
+  isPortalLoading.value = account !== undefined
+  if (account === undefined) return
 
-    if (response.code !== 0) {
+  try {
+    const response = (await api.moment.getMomentsPortal()) as MomentsPortalResult
+    if (requestToken !== portalRequestToken || account !== getCurrentMomentsAccountId()) return
+    if (response.code === -101) {
       clearMomentsPortalState()
       return
     }
+    if (response.code !== 0) return
 
+    const responseMid = Number(response.data?.my_info?.mid)
+    if (Number.isInteger(responseMid) && responseMid > 0 && responseMid !== account) return
+    portalAccountId = account
     portalUser.value = response.data?.my_info || null
-    portalLiveUsers.value = response.data?.live_users?.items || []
-    portalLiveCount.value = response.data?.live_users?.count ?? portalLiveUsers.value.length
+    const normalizedLiveUsers = normalizePortalLiveUsers(response.data?.live_users?.items)
+    portalLiveUsers.value = normalizedLiveUsers
+    const parsedLiveCount = parseNonNegativeInteger(response.data?.live_users?.count)
+    portalLiveCount.value =
+      parsedLiveCount !== undefined
+        ? Math.max(parsedLiveCount, normalizedLiveUsers.length)
+        : normalizedLiveUsers.length > 0
+          ? normalizedLiveUsers.length
+          : undefined
     portalUpList.value = normalizePortalUpList(response.data)
-  }
-  catch {
-    if (requestToken === portalRequestToken)
-      clearMomentsPortalState()
-  }
-  finally {
-    if (requestToken === portalRequestToken)
+  } catch {
+    // 与非零状态码一样，网络异常不代表服务端返回了空列表。
+  } finally {
+    if (requestToken === portalRequestToken) {
+      if (account !== getCurrentMomentsAccountId()) clearMomentsPortalState()
       isPortalLoading.value = false
+    }
+  }
+}
+
+function clearSidebarLiveState() {
+  sidebarLiveRequest.value?.abort()
+  sidebarLiveRequest.value = undefined
+  supplementLiveUsers.value = []
+  supplementLiveTotal.value = undefined
+  sidebarLiveLoadFailed.value = false
+  nextSidebarLivePage.value = 1
+}
+
+function reloadSidebarLive() {
+  clearSidebarLiveState()
+  void loadSidebarLivePage()
+}
+
+function reloadMomentsSidebar() {
+  void loadMomentsPortal()
+  void syncPinnedGroupNames()
+  reloadSidebarLive()
+}
+
+async function loadSidebarLivePage() {
+  if (isMomentsDisposed) return
+  const account = getCurrentMomentsAccountId()
+  if (feedAccountId.value !== account) {
+    // Cookie 先于顶栏切号时走统一切号入口，清空旧账号列表与分页游标后再加载新账号。
+    void loadMoments(true)
+    return
+  }
+
+  let currentPage: number | undefined = nextSidebarLivePage.value
+  if (
+    currentPage === undefined ||
+    account === undefined ||
+    !liveEnabled.value ||
+    isSidebarLiveLoading.value
+  ) {
+    return
+  }
+
+  const request = new AbortController()
+  sidebarLiveRequest.value = request
+  sidebarLiveLoadFailed.value = false
+  try {
+    while (currentPage !== undefined) {
+      const page: number = currentPage
+      const response: MomentsSidebarLiveResult | undefined = await api.moment.getTopBarLiveMoments(
+        {
+          page,
+          pagesize: SIDEBAR_LIVE_PAGE_SIZE,
+        },
+        { signal: request.signal },
+      )
+      if (
+        request.signal.aborted ||
+        account !== getCurrentMomentsAccountId() ||
+        feedAccountId.value !== account
+      )
+        return
+
+      if (response?.code === -101) {
+        supplementLiveUsers.value = []
+        supplementLiveTotal.value = undefined
+        nextSidebarLivePage.value = undefined
+        return
+      }
+
+      if (response?.code !== 0 || !response.data) {
+        sidebarLiveLoadFailed.value = true
+        return
+      }
+
+      const rawItems = response.data.list ?? []
+      const items = rawItems
+        .map(normalizeTopBarLiveUser)
+        .filter((item): item is MomentsSidebarLiveUser => item !== null)
+      const reportedTotal = parseNonNegativeInteger(response.data.results)
+      const total =
+        reportedTotal !== undefined && reportedTotal >= rawItems.length ? reportedTotal : undefined
+      const reportedPageSize = parseNonNegativeInteger(response.data.pagesize)
+      const pageSize =
+        reportedPageSize && reportedPageSize > 0 ? reportedPageSize : SIDEBAR_LIVE_PAGE_SIZE
+
+      // 开播状态变化会让房间跨页移动，按房间号/UID 合并以免重复。
+      const visibleCountBeforeMerge = sidebarLiveUsers.value.length
+      const { users: mergedSupplementUsers, addedCount: addedSupplementCount } =
+        mergeSidebarLiveUsers(supplementLiveUsers.value, items)
+      supplementLiveUsers.value = mergedSupplementUsers
+      supplementLiveTotal.value = total ?? supplementLiveTotal.value
+
+      const hasMore: boolean =
+        rawItems.length > 0 &&
+        (total === undefined
+          ? rawItems.length >= pageSize && addedSupplementCount > 0
+          : page * pageSize < total)
+      const nextPage: number | undefined = hasMore ? page + 1 : undefined
+      nextSidebarLivePage.value = nextPage
+
+      const addedVisibleCount = sidebarLiveUsers.value.length - visibleCountBeforeMerge
+      // 当前页全部命中动态接口已展示项时继续向后翻页，避免触底补全无新增条目。
+      if (addedVisibleCount > 0 || addedSupplementCount === 0 || nextPage === undefined) break
+
+      currentPage = nextPage
+    }
+  } catch {
+    if (!request.signal.aborted && account === getCurrentMomentsAccountId())
+      sidebarLiveLoadFailed.value = true
+  } finally {
+    if (sidebarLiveRequest.value === request) sidebarLiveRequest.value = undefined
   }
 }
 
 function refresh() {
+  groupMemberMidsCache.clear()
   isInitialLoading.value = moments.value.length === 0
+  const accountChanged = feedAccountId.value !== getCurrentMomentsAccountId()
   void loadMoments(true)
-  void loadMomentsPortal()
+  if (!accountChanged) reloadMomentsSidebar()
   void ensureWatchLaterState()
 }
 
 function handleDetailFrameMessage(event: MessageEvent) {
   const messageType = event.data && typeof event.data === 'object' ? event.data.type : event.data
   if (
-    (messageType === DRAWER_VIDEO_ENTER_PAGE_FULL || messageType === DRAWER_VIDEO_EXIT_PAGE_FULL)
-    && event.source === detailIframeRef.value?.contentWindow
+    (messageType === DRAWER_VIDEO_ENTER_PAGE_FULL || messageType === DRAWER_VIDEO_EXIT_PAGE_FULL) &&
+    event.source === detailIframeRef.value?.contentWindow
   ) {
-    if (messageType === DRAWER_VIDEO_ENTER_PAGE_FULL)
-      setDetailPlayerImmersive(true)
-    else
-      syncDetailPlayerImmersiveFromIframe()
+    if (messageType === DRAWER_VIDEO_ENTER_PAGE_FULL) setDetailPlayerImmersive(true)
+    else syncDetailPlayerImmersiveFromIframe()
     return
   }
 
   const type = event.data?.type
   if (type === 'BEWLY_OPUS_IMAGE_VIEWER_OPEN') {
-    if (event.source !== detailIframeRef.value?.contentWindow)
-      return
+    if (event.source !== detailIframeRef.value?.contentWindow) return
     const source = event.source as Window
-    if (!openDetailImageViewer(event.data.urls, event.data.index, source))
-      return
+    if (!openDetailImageViewer(event.data.urls, event.data.index, source)) return
     try {
       source.postMessage({ type: 'BEWLY_OPUS_IMAGE_VIEWER_ACK' }, '*')
-    }
-    catch {
+    } catch {
       // iframe 已销毁时忽略
     }
     return
@@ -3830,34 +4466,50 @@ function handleDetailFrameMessage(event: MessageEvent) {
     return
   }
   // iframe 内 ESC 会 post 该消息；Dialog 场景下同步关闭详情
-  if (type === 'BEWLY_DRAWER_CLOSE_REQUEST' && selectedMoment.value)
-    closeMomentDetail()
+  if (type === BEWLY_DRAWER_CLOSE_REQUEST && selectedMoment.value) closeMomentDetail()
 }
 
 onMounted(() => {
   setupVirtualObservers()
-  gridObserver = new ResizeObserver(() => {
-    updateGridColumnCount()
-    updateVirtualColumns()
+  // 忽略分页追加导致的纯高度增长，仅在布局/网格宽度变化时重算列数与几何缓存。
+  gridObserver = new ResizeObserver((entries) => {
+    let widthChanged = false
+    for (const entry of entries) {
+      const width = entry.contentRect.width
+      if (entry.target === layoutRef.value) {
+        if (Math.abs(width - lastObservedLayoutWidth) > 0.5) {
+          lastObservedLayoutWidth = width
+          widthChanged = true
+        }
+      } else if (entry.target === gridRef.value) {
+        if (Math.abs(width - lastObservedGridWidth) > 0.5) {
+          lastObservedGridWidth = width
+          widthChanged = true
+        }
+      }
+    }
+    if (!widthChanged) return
+    scheduleGridLayoutSync()
   })
   nextTick(() => {
-    if (layoutRef.value)
-      gridObserver?.observe(layoutRef.value)
-    if (gridRef.value)
-      gridObserver?.observe(gridRef.value)
-    updateGridColumnCount()
+    if (isMomentsDisposed) return
+    if (layoutRef.value) gridObserver?.observe(layoutRef.value)
+    if (gridRef.value) gridObserver?.observe(gridRef.value)
     attachViewportScroll()
     setupVirtualObservers()
-    updateVirtualColumns()
+    scheduleGridLayoutSync()
   })
   window.addEventListener('message', handleDetailFrameMessage)
   window.addEventListener('resize', syncDetailFrameViewport)
+  window.addEventListener('resize', scheduleGridLayoutSync, { passive: true })
+  window.addEventListener('keydown', handleUpNavKeydown)
+  window.addEventListener('pointerdown', handleViewportPointerDown, { passive: true })
+  window.addEventListener('keydown', handleUserScrollKeydown)
   document.addEventListener('visibilitychange', handleDocumentVisibilityChange)
   refresh()
   handlePageRefresh.value = refresh
   handleReachBottom.value = () => {
-    if (requiresManualMomentPaging() || !hasFeedScrollSinceReset)
-      return
+    if (requiresManualMomentPaging() || !hasFeedScrollSinceReset) return
     void loadMoments()
   }
 })
@@ -3865,24 +4517,26 @@ onMounted(() => {
 onBeforeUnmount(() => {
   isMomentsDisposed = true
   feedRequestToken += 1
-  wantedFeedBuffer = undefined
+  portalRequestToken++
+  pinnedGroupsSyncToken++
+  sidebarLiveRequest.value?.abort()
   gridObserver?.disconnect()
   cardMeasureObserver?.disconnect()
   visibilityObserver?.disconnect()
-  upListResizeObserver?.disconnect()
-  upListResizeObserver = undefined
   detachViewportScroll()
-  cleanupLivePreviewPlayer()
+  cancelVirtualSettle()
+  clearMomentPreview()
   closeMomentDetail()
-  Object.keys(previewUrls).forEach(key => delete previewUrls[key])
   videoCidCache.clear()
   videoCidRequests.clear()
-  Object.keys(videoAspectRatios).forEach(key => delete videoAspectRatios[key])
-  visibleMomentIds.clear()
+  Object.keys(videoAspectRatios).forEach((key) => delete videoAspectRatios[key])
   cardElements.clear()
   columnMetrics = []
+  mountedColumnWindows = []
+  columnHeadOffsets = []
+  cancelHeadTrim()
   cardMetricPositions.clear()
-  cardEnterTimers.forEach(timer => clearTimeout(timer))
+  cardEnterTimers.forEach((timer) => clearTimeout(timer))
   cardEnterTimers.clear()
   clearDetailLoadTimer()
   if (rebalanceTimer) {
@@ -3893,105 +4547,123 @@ onBeforeUnmount(() => {
     cancelAnimationFrame(virtualRaf)
     virtualRaf = 0
   }
+  if (gridLayoutSyncRaf !== undefined) cancelAnimationFrame(gridLayoutSyncRaf)
   window.removeEventListener('message', handleDetailFrameMessage)
   window.removeEventListener('resize', syncDetailFrameViewport)
+  window.removeEventListener('resize', scheduleGridLayoutSync)
+  window.removeEventListener('keydown', handleUpNavKeydown)
+  window.removeEventListener('pointerdown', handleViewportPointerDown)
+  window.removeEventListener('keydown', handleUserScrollKeydown)
   document.removeEventListener('visibilitychange', handleDocumentVisibilityChange)
   handlePageRefresh.value = undefined
   handleReachBottom.value = undefined
 })
 
-watch(() => scrollViewportRef.value, () => {
-  detachViewportScroll()
-  attachViewportScroll()
-  setupVirtualObservers()
-  updateVirtualColumns()
-})
+watch(
+  () => scrollViewportRef.value,
+  () => {
+    detachViewportScroll()
+    attachViewportScroll()
+    setupVirtualObservers()
+    scheduleGridLayoutSync()
+  },
+)
 
 // 列表从 skeleton 切到真实网格后补观察，确保列宽/列数及时更新
 watch(gridRef, (el, prev) => {
-  if (prev && gridObserver)
-    gridObserver.unobserve(prev)
+  if (prev && gridObserver) gridObserver.unobserve(prev)
   if (el && gridObserver) {
+    lastObservedGridWidth = el.clientWidth
     gridObserver.observe(el)
-    updateGridColumnCount()
-    updateVirtualColumns()
+    scheduleGridLayoutSync()
   }
 })
 
-// 骨架屏退出后网格位置会变化，立即按真实位置重算首屏虚拟窗口
-watch(isInitialLoading, async (loading) => {
-  if (loading)
-    return
-  await nextTick()
-  updateGridColumnCount()
-  updateVirtualColumns()
+// 骨架屏退出后用真实网格位置重算首屏虚拟窗口。
+watch(isInitialLoading, (loading) => {
+  if (!loading) scheduleGridLayoutSync()
 })
+watch(availableWidgets, scheduleGridLayoutSync, { flush: 'post' })
+
+const topWidgetsRef = ref<HTMLElement | null>(null)
+useResizeObserver(topWidgetsRef, scheduleGridLayoutSync)
+
+watch([upNavTargets, isLayoutEditing, isPortalLoading], () => {
+  if (isLayoutEditing.value || isPortalLoading.value) return
+  // 包括移除固定 UP、隐藏导航、成功返回空列表。失败保留的同账号选项仍在目标列表中。
+  if (!upNavTargets.value.some((item) => item.key === activeUpNavKey.value))
+    handleUpFilterChange('')
+})
+
+watch(momentsAccount, (account) => {
+  if (feedAccountId.value !== account) void loadMoments(true)
+})
+
+watch(liveEnabled, reloadSidebarLive)
 
 watch(
   [
-    () => settings.value.momentsSidebarShowUserCard,
-    () => settings.value.momentsSidebarShowPublish,
-    () => settings.value.momentsSidebarShowLive,
-    () => settings.value.momentsSidebarShowHotSearch,
+    () => settings.value.momentsGridColumns,
+    () => layout.value.cardMaxWidth,
+    () => layout.value.sidebarWidth,
+    () => layout.value.pageMaxWidth,
   ],
-  async () => {
-    await nextTick()
-    updateGridColumnCount()
-  },
-)
-
-watch(
-  () => settings.value.momentsGridColumns,
-  async () => {
-    Object.keys(cardHeights).forEach(key => delete cardHeights[key])
-    settledHeights.clear()
-    await nextTick()
-    updateGridColumnCount()
-    rebuildColumnMetrics()
-    updateVirtualColumns()
-  },
-)
-
-watch(upListScrollerRef, async () => {
-  await nextTick()
-  setupUpListScrollerObserver()
-})
-
-watch(
-  [
-    () => visiblePortalUpList.value.map(up => up.mid).join(','),
-    () => settings.value.momentsEnableWantedFilter,
-    () => isPortalLoading.value,
-  ],
-  async () => {
-    await nextTick()
-    updateUpListScrollState()
-  },
-)
-
-watch(
-  () => momentsWantedUsers.value.map(user => user.mid).join(','),
   () => {
-    if (activeMomentGroup.value === 'wanted')
-      void loadMoments(true)
+    gridMetricsInvalidated = true
+    scheduleGridLayoutSync()
   },
 )
 
 watch(
-  () => momentsPinnedUsers.value.map(user => user.mid).join(','),
-  async () => {
-    await nextTick()
-    updateUpListScrollState()
+  () => visiblePinnedGroups.value.map((group) => `${group.tagid}:${group.name}`).join(','),
+  () => {
+    if (
+      selectedGroupId.value !== null &&
+      !visiblePinnedGroups.value.some((group) => group.tagid === selectedGroupId.value)
+    ) {
+      handleUpFilterChange('')
+    }
   },
 )
 
 watch(
-  () => settings.value.momentsEnableWantedFilter,
-  (enabled) => {
-    if (enabled || activeMomentGroup.value !== 'wanted')
+  () => Array.from(blockedMomentUserMids.value).join(','),
+  (nextValue, prevValue) => {
+    if (nextValue === prevValue) return
+    if (selectedHostMid.value) return
+
+    const nextMids = new Set(nextValue ? nextValue.split(',') : [])
+    const prevMids = new Set(prevValue ? prevValue.split(',') : [])
+    const addedMids = new Set<string>()
+    let hasRemoved = false
+
+    for (const mid of nextMids) {
+      if (!prevMids.has(mid)) addedMids.add(mid)
+    }
+    for (const mid of prevMids) {
+      if (!nextMids.has(mid)) {
+        hasRemoved = true
+        break
+      }
+    }
+
+    if (!hasRemoved && addedMids.size > 0) {
+      removeMomentsByAuthorMids(addedMids)
+      if (selectedGroupId.value !== null) {
+        for (const midStr of addedMids) {
+          const midNum = Number(midStr)
+          groupAggregateState.memberMids.delete(midNum)
+        }
+        for (const cursor of groupAggregateState.cursors) {
+          if (addedMids.has(String(cursor.mid))) {
+            cursor.hasMore = false
+            cursor.buffer = []
+          }
+        }
+      }
       return
+    }
 
-    activeMomentGroup.value = 'all'
     resetMomentsScroll()
     void loadMoments(true)
   },
@@ -4026,161 +4698,92 @@ watch(
     () => settings.value.momentsVideoPreviewDelayed,
     () => settings.value.momentsOnlyCoverVideoPreview,
   ],
-  () => {
-    const activeMoment = moments.value.find(moment => moment.id === hoveredMediaId.value)
-    if (!activeMoment)
-      return
-
-    hoveredMediaId.value = ''
-    cleanupLivePreviewPlayer()
-    if (previewUrls[activeMoment.id])
-      delete previewUrls[activeMoment.id]
-  },
+  clearMomentPreview,
 )
+
+// 标签栏右键快捷菜单直接读写原设置字段；3、4 列需在设置中确认解锁，已启用时才列出。
+const quickSettingsMenuRef = ref<InstanceType<typeof QuickSettingsMenu> | null>(null)
+const momentsQuickSettingsItems = computed((): QuickSettingsMenuItem[] => {
+  const currentColumns = settings.value.momentsGridColumns
+  const columnOptions: MomentsGridColumns[] =
+    currentColumns === '3' || currentColumns === '4' ? ['2', '1', '3', '4'] : ['2', '1']
+
+  return [
+    ...(['left', 'center'] as const).map((position, index) => ({
+      key: `tabs-position-${position}`,
+      label: t(`common.position.${position}`),
+      icon: position === 'left' ? 'i-tabler-align-left' : 'i-tabler-align-center',
+      type: 'radio' as const,
+      checked: settings.value.momentsTabsPosition === position,
+      group: index === 0 ? t('settings.moments_tabs_position') : undefined,
+      select: () => {
+        settings.value.momentsTabsPosition = position
+      },
+    })),
+    ...columnOptions.map((columns, index) => ({
+      key: `grid-columns-${columns}`,
+      label: t('settings.moments_grid_columns_option', { count: Number(columns) }),
+      icon: columns === '1' ? 'i-tabler-list-check' : 'i-tabler-layout-grid',
+      type: 'radio' as const,
+      checked: currentColumns === columns,
+      divider: index === 0,
+      group: index === 0 ? t('settings.moments_grid_columns') : undefined,
+      select: () => {
+        settings.value.momentsGridColumns = columns
+      },
+    })),
+    {
+      key: 'filter-entry',
+      label: t('settings.moments_show_filter_entry'),
+      icon: 'i-tabler-filter',
+      checked: settings.value.momentsShowFilterEntry,
+      divider: true,
+      select: () => {
+        settings.value.momentsShowFilterEntry = !settings.value.momentsShowFilterEntry
+      },
+    },
+    {
+      key: 'video-preview',
+      label: t('settings.moments_enable_video_preview'),
+      icon: 'i-tabler-player-play',
+      checked: settings.value.momentsEnableVideoPreview,
+      select: () => {
+        settings.value.momentsEnableVideoPreview = !settings.value.momentsEnableVideoPreview
+      },
+    },
+  ]
+})
 </script>
 
 <template>
-  <section class="moments-page">
+  <section
+    ref="pageRef"
+    class="moments-page"
+    @wheel.passive="handlePageScrollInput"
+    @touchstart.passive="handlePageScrollInput"
+    @touchmove.passive="handlePageScrollInput"
+  >
     <div
       ref="layoutRef"
       class="moments-layout"
+      :style="layoutStyle"
       :class="{
-        'moments-layout--with-sidebar': showMomentsSidebar || isLayoutEditing,
-        'moments-layout--with-rightbar': showMomentsRightbar || isLayoutEditing,
+        'moments-layout--with-sidebar': showMomentsSidebar,
+        'moments-layout--with-rightbar': showMomentsRightbar,
       }"
     >
-      <aside
-        v-if="showMomentsSidebar || isLayoutEditing"
-        class="moments-sidebar"
-        :aria-label="t('moments.user_info')"
-      >
-        <div v-if="isPortalLoading && !isLayoutEditing" class="moments-sidebar-skeleton" aria-hidden="true">
-          <div v-if="settings.momentsSidebarShowUserCard" class="moments-sidebar-skeleton__profile">
-            <span class="moments-sidebar-skeleton__avatar moments-skeleton-block" />
-            <span class="moments-sidebar-skeleton__name moments-skeleton-block" />
-          </div>
-          <div v-if="settings.momentsSidebarShowUserCard" class="moments-sidebar-skeleton__stats">
-            <span v-for="index in 3" :key="index" class="moments-skeleton-block" />
-          </div>
-          <div v-if="settings.momentsSidebarShowPublish" class="moments-sidebar-skeleton__button moments-skeleton-block" />
-          <div v-if="settings.momentsSidebarShowLive" class="moments-sidebar-skeleton__live">
-            <span v-for="index in 3" :key="index" class="moments-skeleton-block" />
-          </div>
-        </div>
-        <template v-else>
-          <article
-            v-if="isLayoutEditing || (settings.momentsSidebarShowUserCard && portalUser)"
-            class="moments-user-card"
-            data-layout-edit-target="moments-sidebar-user-card"
-            data-layout-settings-menu="BewlyPages"
-            data-layout-settings-page="moments"
-            data-layout-settings-title-key="settings.moments_show_user_card"
-          >
-            <a
-              v-if="portalUser"
-              class="moments-user-card__profile"
-              :href="`https://space.bilibili.com/${portalUser.mid}`"
-              target="_blank"
-              rel="noopener noreferrer"
-            >
-              <img :src="getSidebarAvatarUrl(portalUser.face)" :alt="portalUser.name">
-              <span class="moments-user-card__identity">
-                <strong :style="{ color: portalUser.vip?.nickname_color || undefined }">{{ portalUser.name }}</strong>
-                <span class="moments-user-card__badges">
-                  <em v-if="portalUser.vip?.status === 1 && portalUser.vip.label?.text">{{ portalUser.vip.label.text }}</em>
-                  <i v-if="portalUser.level_info?.current_level">LV{{ portalUser.level_info.current_level }}</i>
-                </span>
-              </span>
-            </a>
-            <div v-if="portalUser" class="moments-user-card__stats">
-              <a
-                class="moments-user-card__stat"
-                :href="`https://space.bilibili.com/${portalUser.mid}/fans/follow`"
-                :title="`${portalUser.following}`"
-                target="_blank"
-                rel="noopener noreferrer"
-              >
-                <strong>{{ numFormatter(portalUser.following) }}</strong>
-                <small>{{ t('moments.following') }}</small>
-              </a>
-              <a
-                class="moments-user-card__stat"
-                :href="`https://space.bilibili.com/${portalUser.mid}/fans/fans`"
-                :title="`${portalUser.follower}`"
-                target="_blank"
-                rel="noopener noreferrer"
-              >
-                <strong>{{ numFormatter(portalUser.follower) }}</strong>
-                <small>{{ t('moments.followers') }}</small>
-              </a>
-              <a
-                class="moments-user-card__stat"
-                :href="`https://space.bilibili.com/${portalUser.mid}/dynamic`"
-                :title="`${portalUser.dyns}`"
-                target="_blank"
-                rel="noopener noreferrer"
-              >
-                <strong>{{ numFormatter(portalUser.dyns) }}</strong>
-                <small>{{ t('moments.posts') }}</small>
-              </a>
-            </div>
-            <div v-else class="moments-sidebar-editor-placeholder">
-              {{ $t('settings.moments_show_user_card') }}
-            </div>
-          </article>
-
-          <a
-            v-if="isLayoutEditing || settings.momentsSidebarShowPublish"
-            class="moments-publish-link"
-            href="https://t.bilibili.com"
-            target="_blank"
-            rel="noopener noreferrer"
-            data-layout-edit-target="moments-sidebar-publish"
-            data-layout-settings-menu="BewlyPages"
-            data-layout-settings-page="moments"
-            data-layout-settings-title-key="settings.moments_show_publish"
-          >
-            <span i-tabler-edit />
-            <span>{{ t('moments.publish') }}</span>
-            <span i-tabler-external-link />
-          </a>
-
-          <section
-            v-if="isLayoutEditing || (settings.momentsSidebarShowLive && portalLiveUsers.length)"
-            class="moments-live-card"
-            data-layout-edit-target="moments-sidebar-live"
-            data-layout-settings-menu="BewlyPages"
-            data-layout-settings-page="moments"
-            data-layout-settings-title-key="settings.moments_show_live"
-          >
-            <header>
-              <strong>{{ t('moments.live_now') }} <span>{{ portalLiveCount }}</span></strong>
-            </header>
-            <div v-if="portalLiveUsers.length" class="moments-live-card__list">
-              <a
-                v-for="liveUser in isLayoutEditing ? portalLiveUsers.slice(0, 1) : portalLiveUsers"
-                :key="liveUser.room_id"
-                :href="liveUser.jump_url || `https://live.bilibili.com/${liveUser.room_id}`"
-                target="_blank"
-                rel="noopener noreferrer"
-              >
-                <span class="moments-live-card__avatar">
-                  <img :src="getSidebarAvatarUrl(liveUser.face, 64)" :alt="liveUser.uname" loading="lazy" decoding="async">
-                  <em>{{ t('moments.live_now') }}</em>
-                </span>
-                <span class="moments-live-card__info">
-                  <strong>{{ liveUser.uname }}</strong>
-                  <small>{{ liveUser.title }}</small>
-                </span>
-              </a>
-            </div>
-          </section>
-        </template>
-      </aside>
+      <MomentsWidgets
+        v-if="showMomentsSidebar"
+        class="moments-left"
+        location="left"
+        :widgets="displayedWidgets.left"
+        v-bind="widgetProps"
+      />
 
       <header
         class="moments-filter-header"
         :class="{ 'moments-filter-header--center': settings.momentsTabsPosition === 'center' }"
+        @contextmenu="quickSettingsMenuRef?.open($event)"
       >
         <section
           class="moments-filter-panel bew-segment-control bew-segment-control--surface"
@@ -4189,16 +4792,12 @@ watch(
           data-layout-settings-page="moments"
           data-layout-settings-title-key="settings.moments_tabs_position"
           :class="{
-            'bew-segment-control--static': !settings.enableLiquidSegmentIndicator,
             'bew-segment-control--solid': !settings.enableFrostedGlass,
           }"
         >
           <div class="moments-filter-scroll">
             <div class="moments-filter-inside">
-              <LiquidSegmentIndicator
-                v-if="settings.enableLiquidSegmentIndicator"
-                :active-key="activeMomentFilter"
-              />
+              <SegmentIndicator :active-key="activeMomentFilter" />
               <button
                 v-for="filter in momentFilters"
                 :key="filter.value"
@@ -4214,192 +4813,82 @@ watch(
             </div>
           </div>
         </section>
-      </header>
-
-      <div class="moments-center" :style="momentsContentStyle">
-        <section
-          v-if="isLayoutEditing || showMomentsUpList"
-          class="moments-up-list"
-          :aria-label="t('moments.posts')"
-          data-layout-edit-target="moments-up-list"
+        <MomentsFilterEntry
+          v-if="settings.momentsShowFilterEntry"
+          class="moments-filter-entry"
           data-layout-settings-menu="BewlyPages"
           data-layout-settings-page="moments"
-          data-layout-settings-title-key="settings.moments_show_up_list"
-        >
-          <div class="moments-up-list__start" role="list" :aria-label="t('moments.group_label')">
-            <button
-              type="button"
-              class="moments-up-list__item"
-              :class="{ 'moments-up-list__item--active': !selectedHostMid && activeMomentGroup === 'all' }"
-              role="listitem"
-              :aria-pressed="!selectedHostMid && activeMomentGroup === 'all'"
-              :title="t('moments.all_posts')"
-              @click="handleUpFilterChange('')"
-            >
-              <span class="moments-up-list__avatar moments-up-list__avatar--all" aria-hidden="true">
-                <span
-                  class="moments-up-list__all-icon"
-                  :class="!selectedHostMid && activeMomentGroup === 'all' ? 'i-tabler-windmill-filled' : 'i-tabler-windmill'"
-                />
-              </span>
-              <span class="moments-up-list__name">{{ t('moments.all_posts') }}</span>
-            </button>
-            <button
-              v-if="settings.momentsEnableWantedFilter"
-              type="button"
-              class="moments-up-list__item"
-              data-layout-edit-target="moments-wanted-users"
-              data-layout-settings-menu="BewlyPages"
-              data-layout-settings-page="moments"
-              data-layout-settings-title-key="settings.group_moments_wanted_users"
-              :class="{ 'moments-up-list__item--active': activeMomentGroup === 'wanted' }"
-              role="listitem"
-              :aria-pressed="activeMomentGroup === 'wanted'"
-              :disabled="activeMomentFilter !== 'all' && activeMomentFilter !== 'video'"
-              :aria-label="activeMomentGroup === 'wanted' ? t('moments.cancel_wanted_only') : t('moments.wanted_only')"
-              :title="activeMomentFilter === 'all' || activeMomentFilter === 'video'
-                ? (activeMomentGroup === 'wanted' ? t('moments.cancel_wanted_only') : t('moments.wanted_only'))
-                : t('moments.wanted_scope_hint')"
-              @click="handleMomentGroupChange(activeMomentGroup === 'wanted' ? 'all' : 'wanted')"
-            >
-              <span class="moments-up-list__avatar moments-up-list__avatar--wanted" aria-hidden="true">
-                <span
-                  class="moments-up-list__wanted-icon"
-                  :class="activeMomentGroup === 'wanted' ? 'i-tabler-star-filled' : 'i-tabler-star'"
-                />
-              </span>
-              <span class="moments-up-list__name">{{ t('moments.wanted') }}</span>
-            </button>
-          </div>
+          data-layout-settings-title-key="settings.moments_show_filter_entry"
+        />
+      </header>
 
-          <div class="moments-up-list__main">
-            <span
-              class="moments-up-list__fade moments-up-list__fade--prev"
-              :class="{ 'moments-up-list__fade--visible': canScrollUpListLeft }"
-              aria-hidden="true"
-            />
-            <button
-              v-show="canScrollUpListLeft"
-              type="button"
-              class="moments-up-list__arrow moments-up-list__arrow--prev"
-              :aria-label="t('moments.scroll_left')"
-              :title="t('moments.scroll_left')"
-              @click="scrollUpListBy(-1)"
-            >
-              <span i-tabler-chevron-left aria-hidden="true" />
-            </button>
-            <button
-              v-show="canScrollUpListRight"
-              type="button"
-              class="moments-up-list__arrow moments-up-list__arrow--next"
-              :aria-label="t('moments.scroll_right')"
-              :title="t('moments.scroll_right')"
-              @click="scrollUpListBy(1)"
-            >
-              <span i-tabler-chevron-right aria-hidden="true" />
-            </button>
-
-            <div
-              v-if="isPortalLoading && !portalUpList.length"
-              ref="upListScrollerRef"
-              class="moments-up-list__scroller"
-              aria-hidden="true"
-            >
-              <div
-                v-for="index in 8"
-                :key="index"
-                class="moments-up-list__item moments-up-list__item--skeleton"
-              >
-                <span class="moments-up-list__avatar moments-skeleton-block" />
-                <span class="moments-up-list__name moments-skeleton-block" />
-              </div>
-            </div>
-            <div
-              v-else
-              ref="upListScrollerRef"
-              class="moments-up-list__scroller"
-              role="list"
-              :aria-label="t('moments.frequent_uploaders')"
-              @scroll="updateUpListScrollState"
-              @wheel="handleUpListWheel"
-            >
-              <button
-                v-for="up in visiblePortalUpList"
-                :key="up.mid"
-                type="button"
-                class="moments-up-list__item"
-                :class="{ 'moments-up-list__item--active': selectedHostMid === up.mid && activeMomentGroup === 'all' }"
-                role="listitem"
-                :aria-pressed="selectedHostMid === up.mid && activeMomentGroup === 'all'"
-                :title="up.uname"
-                @click="handleUpFilterChange(up.mid)"
-              >
-                <span class="moments-up-list__avatar">
-                  <img
-                    :src="getSidebarAvatarUrl(up.face, 96)"
-                    :alt="up.uname"
-                    loading="lazy"
-                    decoding="async"
-                  >
-                  <span
-                    v-if="up.has_update"
-                    class="moments-up-list__dot"
-                    :aria-label="t('moments.has_updates')"
-                  />
-                </span>
-                <span class="moments-up-list__name">{{ up.uname }}</span>
-              </button>
-            </div>
-          </div>
-
-          <div
-            v-if="isLayoutEditing || momentsPinnedUsers.length"
-            class="moments-up-list__pinned"
-            :class="{ 'is-expanded': isPinnedListExpanded }"
-            :style="{ width: `${isPinnedListExpanded ? pinnedExpandedWidth : pinnedCollapsedWidth}px` }"
-            role="list"
-            :aria-label="t('moments.pin_uploader')"
-            data-layout-edit-target="moments-pinned-users"
-            data-layout-settings-menu="BewlyPages"
-            data-layout-settings-page="moments"
-            data-layout-settings-title-key="settings.group_moments_pinned_users"
-            @mouseenter="expandPinnedList"
-            @mouseleave="collapsePinnedList"
-            @focusin="expandPinnedList"
-            @focusout="handlePinnedListFocusOut"
-            @wheel="handleUpListWheel"
-          >
-            <span class="moments-up-list__divider" aria-hidden="true" />
-            <span
-              v-if="isLayoutEditing && !momentsPinnedUsers.length"
-              class="moments-up-list__editor-placeholder"
-            >
-              {{ $t('settings.group_moments_pinned_users') }}
-            </span>
-            <button
-              v-for="user in momentsPinnedUsers"
-              :key="user.mid"
-              type="button"
-              class="moments-up-list__item"
-              :class="{ 'moments-up-list__item--active': selectedHostMid === user.mid && activeMomentGroup === 'all' }"
-              role="listitem"
-              :aria-pressed="selectedHostMid === user.mid && activeMomentGroup === 'all'"
-              :title="user.name"
-              @click="handleUpFilterChange(user.mid)"
-            >
-              <span class="moments-up-list__avatar">
-                <img
-                  :src="getSidebarAvatarUrl(user.face, 96)"
-                  :alt="user.name"
-                  loading="lazy"
-                  decoding="async"
-                >
-              </span>
-              <span class="moments-up-list__name">{{ user.name }}</span>
-            </button>
-          </div>
-        </section>
+      <div class="moments-center">
+        <div ref="topWidgetsRef">
+          <MomentsWidgets
+            v-if="displayedWidgets.top.length"
+            location="top"
+            :widgets="displayedWidgets.top"
+            v-bind="widgetProps"
+          />
+        </div>
         <div class="moments-feed">
+          <!-- 零高度容器内的悬浮按钮，不参与布局，避免影响向上插入时的滚动补偿 -->
+          <div
+            v-if="
+              !isInitialLoading &&
+              (showTrimmedHeadNotice ||
+                hasNewerMoments ||
+                showLiveNewMomentsNotice ||
+                canJumpToLastSeen)
+            "
+            class="moments-newer-bar"
+          >
+            <button
+              v-if="showTrimmedHeadNotice"
+              type="button"
+              class="moments-newer-bar__button"
+              @click="jumpToLatestMoments"
+            >
+              <span i-tabler-arrow-up />
+              {{ t('moments.released_above') }} · {{ t('moments.jump_to_latest') }}
+            </button>
+            <button
+              v-else-if="hasNewerMoments"
+              type="button"
+              class="moments-newer-bar__button"
+              @click="jumpToLatestMoments"
+            >
+              <span
+                :class="isLoadingNewerMoments ? 'i-svg-spinners:ring-resize' : 'i-tabler-arrow-up'"
+              />
+              {{ t('moments.newer_above') }} · {{ t('moments.jump_to_latest') }}
+            </button>
+            <button
+              v-else-if="showLiveNewMomentsNotice"
+              type="button"
+              class="moments-newer-bar__button moments-newer-bar__button--live"
+              :disabled="isLoadingLiveNewMoments"
+              @click="loadLiveNewMoments"
+            >
+              <span
+                :class="
+                  isLoadingLiveNewMoments
+                    ? 'i-svg-spinners:ring-resize'
+                    : 'i-tabler-refresh moments-newer-bar__live-icon'
+                "
+              />
+              {{ t('moments.new_moments_available') }}
+            </button>
+            <button
+              v-else
+              type="button"
+              class="moments-newer-bar__button"
+              @click="jumpToLastSeenMoments"
+            >
+              <span i-tabler-arrow-down />
+              {{ t('moments.jump_to_last_seen') }}
+            </button>
+          </div>
           <div v-if="isInitialLoading" class="moments-page__initial-loading">
             <div class="moments-skeleton-grid" :style="momentsGridStyle">
               <div
@@ -4407,11 +4896,7 @@ watch(
                 :key="columnIndex"
                 class="moments-skeleton-column"
               >
-                <article
-                  v-for="itemIndex in 4"
-                  :key="itemIndex"
-                  class="moments-skeleton-card"
-                >
+                <article v-for="itemIndex in 4" :key="itemIndex" class="moments-skeleton-card">
                   <div class="moments-skeleton-card__header">
                     <span class="moments-skeleton-card__avatar moments-skeleton-block" />
                     <span class="moments-skeleton-card__identity">
@@ -4423,11 +4908,20 @@ watch(
                     <div class="moments-skeleton-card__cover moments-skeleton-block" />
                     <div class="moments-skeleton-card__body">
                       <div class="moments-skeleton-card__title moments-skeleton-block" />
-                      <div v-for="lineIndex in 5" :key="lineIndex" class="moments-skeleton-card__line moments-skeleton-block" :class="{ 'moments-skeleton-card__line--short': lineIndex === 5 }" />
+                      <div
+                        v-for="lineIndex in 5"
+                        :key="lineIndex"
+                        class="moments-skeleton-card__line moments-skeleton-block"
+                        :class="{ 'moments-skeleton-card__line--short': lineIndex === 5 }"
+                      />
                     </div>
                   </div>
                   <div class="moments-skeleton-card__footer">
-                    <span v-for="actionIndex in 3" :key="actionIndex" class="moments-skeleton-card__action moments-skeleton-block" />
+                    <span
+                      v-for="actionIndex in 3"
+                      :key="actionIndex"
+                      class="moments-skeleton-card__action moments-skeleton-block"
+                    />
                   </div>
                 </article>
               </div>
@@ -4439,25 +4933,35 @@ watch(
             class="moments-grid"
             :style="momentsGridStyle"
           >
-            <div v-for="(column, columnIndex) in virtualColumns" :key="columnIndex" class="moments-grid__column">
-              <div v-if="column.topPad" class="moments-grid__spacer" :style="{ height: `${column.topPad}px` }" />
+            <div
+              v-for="(column, columnIndex) in virtualColumns"
+              :key="columnIndex"
+              class="moments-grid__column"
+            >
+              <div
+                v-if="column.topPad"
+                class="moments-grid__spacer"
+                :style="{ height: `${column.topPad}px` }"
+              />
               <MomentCard
-                v-for="moment in column.items" :key="moment.id"
+                v-for="moment in column.items"
+                :key="moment.id"
                 :moment="moment"
                 :card-width="gridCardWidth"
                 :image-ratio="coverRatios[moment.id]"
                 :ready="readyCardIds.has(moment.id)"
                 :entering="enteringCardIds.has(moment.id)"
-                :preview-active="Boolean(hoveredMediaId === moment.id && previewUrls[moment.id])"
-                :preview-url="previewUrls[moment.id]"
+                :preview-active="hoveredMediaId === moment.id && Boolean(previewUrl)"
+                :preview-url="hoveredMediaId === moment.id ? previewUrl : undefined"
                 :is-like-loading="likingMomentIds.has(moment.id)"
                 :is-reservation-loading="reservationLoadingMomentIds.has(moment.id)"
-                :is-watch-later-added="isInWatchLater"
-                :is-watch-later-loading="isWatchLaterLoading"
-                @card-element="element => bindCardEl(element, moment)"
+                :last-seen="moment.id === lastSeenMomentId"
+                @card-element="(element) => bindCardEl(element, moment)"
                 @open-detail="openMomentDetail"
                 @open-media="openMomentMedia"
-                @open-image-preview="openMomentImagePreview"
+                @open-image-preview="
+                  (urls, index, trigger) => openDetailImageViewer(urls, index, null, trigger)
+                "
                 @media-enter="handleMediaEnter"
                 @media-leave="handleMediaLeave"
                 @cover-load="(event, momentId) => handleCoverLoad(event, momentId)"
@@ -4465,38 +4969,69 @@ watch(
                 @preview-canplay="playPreview"
                 @open-link="handleOpenLink"
                 @open-lottery="lotteryDialogUrl = $event"
-                @toggle-watch-later="toggleMomentWatchLater"
                 @toggle-like="toggleMomentLike"
                 @toggle-reservation="toggleMomentReservation"
+                @removed="removeMoment"
+                @panel-expanded-change="handlePanelExpandedChange"
               />
-              <div v-if="column.bottomPad" class="moments-grid__spacer" :style="{ height: `${column.bottomPad}px` }" />
+              <div
+                v-if="column.bottomPad"
+                class="moments-grid__spacer"
+                :style="{ height: `${column.bottomPad}px` }"
+              />
             </div>
           </div>
           <div v-else-if="!isInitialLoading" class="moments-page__empty">
-            <span i-tabler-windmill text="size-$bew-icon-size-xl" /><p>{{ activeMomentGroup === 'wanted' ? (momentsWantedUsers.length ? t('moments.no_recent_updates') : t('moments.add_wanted_first')) : t('moments.empty') }}</p><Button
-              v-if="activeMomentGroup !== 'wanted' || momentsWantedUsers.length"
-              type="secondary"
-              :disabled="isLoading"
-              @click="requiresManualMomentPaging() && !noMoreContent ? (activeMomentGroup === 'wanted' ? loadMoreWantedMoments() : loadMoreFilteredMoments()) : refresh()"
-            >
-              {{ isLoading ? t('common.loading') : requiresManualMomentPaging() ? (!noMoreContent ? t('common.load_more') : (activeMomentGroup === 'wanted' ? t('moments.recheck') : t('moments.reload'))) : t('moments.reload') }}
-            </Button>
-            <Button
-              v-else
-              type="primary"
-              @click="openWantedUsersSettings"
-            >
-              {{ t('settings.btn.open_settings') }}
-            </Button>
+            <span i-tabler-windmill text="size-$bew-icon-size-xl" />
+            <p>
+              {{
+                selectedGroupId !== null && groupLoadFailed
+                  ? t('common.load_failed')
+                  : selectedGroupId !== null && groupLoadMorePaused && !noMoreContent
+                    ? groupEmptyScanCount > 0
+                      ? t('moments.group_empty_paused_scanned', { count: groupEmptyScanCount })
+                      : t('moments.group_empty_paused')
+                    : selectedGroupId !== null && groupAggregateStrategy === 'empty'
+                      ? t('moments.group_empty_members')
+                      : t('moments.empty')
+              }}
+            </p>
+            <div class="moments-page__empty-actions">
+              <Button
+                type="secondary"
+                :disabled="isLoading"
+                @click="
+                  requiresManualMomentPaging() && !noMoreContent ? loadMoreMoments() : refresh()
+                "
+              >
+                {{
+                  isLoading
+                    ? t('common.loading')
+                    : groupLoadMorePaused && !noMoreContent
+                      ? t('moments.group_continue_loading')
+                      : requiresManualMomentPaging() && !noMoreContent
+                        ? t('common.load_more')
+                        : t('moments.reload')
+                }}
+              </Button>
+              <Button
+                v-if="selectedGroupId !== null && groupLoadMorePaused && !noMoreContent"
+                type="tertiary"
+                :disabled="isLoading"
+                @click="refresh()"
+              >
+                {{ t('moments.reload') }}
+              </Button>
+            </div>
           </div>
           <button
             v-if="requiresManualMomentPaging() && moments.length && !isLoading && !noMoreContent"
             type="button"
-            class="moments-wanted-load-more"
-            @click="activeMomentGroup === 'wanted' ? loadMoreWantedMoments() : loadMoreFilteredMoments()"
+            class="moments-load-more"
+            @click="loadMoreMoments()"
           >
             <span i-tabler-arrow-down />
-            {{ t('common.load_more') }}
+            {{ groupLoadMorePaused ? t('moments.group_continue_loading') : t('common.load_more') }}
           </button>
           <p
             v-if="!isInitialLoading && moments.length"
@@ -4516,32 +5051,20 @@ watch(
         </div>
       </div>
 
-      <aside
-        v-if="showMomentsRightbar || isLayoutEditing"
-        class="moments-rightbar"
-        :aria-label="t('search_bar.hot_search_title')"
-      >
-        <MomentsHotSearch
-          v-if="settings.momentsSidebarShowHotSearch"
-          data-layout-edit-target="moments-sidebar-hot-search"
-          data-layout-settings-menu="BewlyPages"
-          data-layout-settings-page="moments"
-          data-layout-settings-title-key="settings.moments_show_hot_search"
-        />
-        <div
-          v-else
-          class="moments-rightbar-placeholder moments-sidebar-editor-placeholder"
-          data-layout-edit-target="moments-sidebar-hot-search"
-          data-layout-settings-menu="BewlyPages"
-          data-layout-settings-page="moments"
-          data-layout-settings-title-key="settings.moments_show_hot_search"
-        >
-          {{ $t('settings.moments_show_hot_search') }}
-        </div>
-      </aside>
+      <MomentsWidgets
+        v-if="showMomentsRightbar"
+        class="moments-right"
+        location="right"
+        :widgets="displayedWidgets.right"
+        v-bind="widgetProps"
+      />
     </div>
 
-    <MomentLotteryDialog v-if="lotteryDialogUrl" :url="lotteryDialogUrl" @close="lotteryDialogUrl = ''" />
+    <MomentLotteryDialog
+      v-if="lotteryDialogUrl"
+      :url="lotteryDialogUrl"
+      @close="lotteryDialogUrl = ''"
+    />
 
     <Dialog
       v-if="selectedMoment && detailFrameUrl"
@@ -4552,12 +5075,22 @@ watch(
       :show-border="false"
       :show-footer="false"
       :frosted-glass="false"
-      :title="selectedMoment.isLive ? t('moments.live_room') : selectedMoment.isVideo ? t('moments.video_playback') : selectedMoment.author.name"
-      :desc="selectedMoment.isLive || selectedMoment.isVideo ? selectedMoment.title || selectedMoment.author.name : (selectedMoment.time || t('moments.detail'))"
+      :title="
+        selectedMoment.isLive
+          ? t('moments.live_room')
+          : selectedMoment.isVideo
+            ? t('moments.video_playback')
+            : selectedMoment.author.name
+      "
+      :desc="
+        selectedMoment.isLive || selectedMoment.isVideo
+          ? selectedMoment.title || selectedMoment.author.name
+          : selectedMoment.time || t('moments.detail')
+      "
       :width="detailDialogWidth"
       :height="detailDialogHeight"
-      :content-height="detailContentHeight"
-      :content-max-height="detailContentHeight"
+      :content-height="detailDialogHeight"
+      :content-max-height="detailDialogHeight"
       @close="closeMomentDetail"
     >
       <template #floating-actions>
@@ -4572,11 +5105,14 @@ watch(
             <a
               class="moment-detail-actions__open"
               :class="{ 'is-hidden': detailPlayerImmersive }"
-              :href="detailFrameUrl"
+              :href="detailExternalUrl"
               :aria-hidden="detailPlayerImmersive ? 'true' : undefined"
               :tabindex="detailPlayerImmersive ? -1 : 0"
               target="_blank"
               rel="noopener noreferrer"
+              @pointerdown="syncDetailExternalUrl"
+              @focus="syncDetailExternalUrl"
+              @contextmenu="syncDetailExternalUrl"
               @click.prevent.stop="openDetailFrameInNewTab"
             >
               {{ t('moments.new_tab') }}
@@ -4602,14 +5138,27 @@ watch(
         }"
       >
         <div class="moment-detail-frame__loading" aria-hidden="true">
-          <img class="moment-detail-frame__loading-icon" :src="loadingGifUrl" alt="" aria-hidden="true">
-          {{ selectedMoment.isLive ? t('moments.opening_live') : selectedMoment.isVideo ? t('moments.opening_video') : selectedMoment.isForward ? t('moments.opening_forward') : t('moments.loading_detail') }}
+          <img
+            class="moment-detail-frame__loading-icon"
+            :src="loadingGifUrl"
+            alt=""
+            aria-hidden="true"
+          />
+          {{
+            selectedMoment.isLive
+              ? t('moments.opening_live')
+              : selectedMoment.isVideo
+                ? t('moments.opening_video')
+                : selectedMoment.isForward
+                  ? t('moments.opening_forward')
+                  : t('moments.loading_detail')
+          }}
         </div>
         <iframe
           ref="detailIframeRef"
           :key="detailFrameUrl"
           class="moment-detail-frame__iframe"
-          :name="selectedMoment.isVideo ? MOMENTS_VIDEO_DIALOG_IFRAME_NAME : undefined"
+          :name="selectedMoment.isVideo ? VIDEO_DIALOG_IFRAME_NAME : undefined"
           :src="detailFrameUrl"
           :title="t('moments.author_detail', { name: selectedMoment.author.name })"
           referrerpolicy="no-referrer-when-downgrade"
@@ -4624,6 +5173,7 @@ watch(
       <div
         ref="detailImageViewerRef"
         class="moment-image-viewer"
+        :class="{ 'is-close-bottom': settings.imageViewerCloseAtBottom }"
         role="dialog"
         aria-modal="true"
         :aria-label="t('moments.image_viewer')"
@@ -4639,6 +5189,9 @@ watch(
         >
           <span i-tabler-x />
         </button>
+        <span v-if="detailImageViewerUrls.length > 1" class="moment-image-viewer__counter">
+          {{ detailImageViewerIndex + 1 }} / {{ detailImageViewerUrls.length }}
+        </span>
         <div class="moment-image-viewer__stage" @click.self="closeDetailImageViewer">
           <img
             :src="detailImageViewerUrl"
@@ -4649,13 +5202,13 @@ watch(
               'is-dragging': detailImageViewerDragging,
             }"
             :style="{ transform: detailImageViewerTransform }"
-            draggable="false"
+            :draggable="detailImageViewerScale <= 1"
             @dblclick.prevent.stop="handleDetailImageViewerDoubleClick"
             @pointerdown="handleDetailImageViewerPointerDown"
             @pointermove="handleDetailImageViewerPointerMove"
             @pointerup="handleDetailImageViewerPointerEnd"
             @pointercancel="handleDetailImageViewerPointerEnd"
-          >
+          />
         </div>
         <button
           v-if="detailImageViewerUrls.length > 1"
@@ -4676,18 +5229,39 @@ watch(
           <span i-tabler-chevron-right />
         </button>
         <div class="moment-image-viewer__toolbar">
-          <span class="moment-image-viewer__counter">
-            {{ detailImageViewerIndex + 1 }}/{{ detailImageViewerUrls.length }}
-          </span>
-          <span class="moment-image-viewer__divider" />
-          <button type="button" :aria-label="t('moments.zoom_out')" :title="t('moments.zoom_out')" @click="setDetailImageViewerScale(detailImageViewerScale - 0.25)">
+          <button
+            type="button"
+            :aria-label="t('moments.zoom_out')"
+            :title="t('moments.zoom_out')"
+            @click="setDetailImageViewerScale(detailImageViewerScale - 0.25)"
+          >
             −
           </button>
-          <span class="moment-image-viewer__zoom">{{ Math.round(detailImageViewerScale * 100) }}%</span>
-          <button type="button" :aria-label="t('moments.zoom_in')" :title="t('moments.zoom_in')" @click="setDetailImageViewerScale(detailImageViewerScale + 0.25)">
+          <input
+            class="moment-image-viewer__zoom"
+            type="text"
+            inputmode="decimal"
+            :value="formatDetailImageViewerZoom()"
+            :aria-label="t('moments.zoom_input')"
+            :title="t('moments.zoom_input')"
+            @focus="($event.target as HTMLInputElement).select()"
+            @keydown="handleDetailImageViewerZoomKeydown"
+            @change="applyDetailImageViewerZoomInput"
+          />
+          <button
+            type="button"
+            :aria-label="t('moments.zoom_in')"
+            :title="t('moments.zoom_in')"
+            @click="setDetailImageViewerScale(detailImageViewerScale + 0.25)"
+          >
             +
           </button>
-          <button type="button" :aria-label="t('moments.fit_window')" :title="t('moments.fit_window')" @click="resetDetailImageViewerTransform">
+          <button
+            type="button"
+            :aria-label="t('moments.fit_window')"
+            :title="t('moments.fit_window')"
+            @click="resetDetailImageViewerTransform"
+          >
             1:1
           </button>
           <button
@@ -4701,42 +5275,60 @@ watch(
         </div>
       </div>
     </Teleport>
+
+    <QuickSettingsMenu
+      ref="quickSettingsMenuRef"
+      :items="momentsQuickSettingsItems"
+      :settings-target="{
+        menu: 'BewlyPages',
+        secondaryPage: 'moments',
+        targetTitleKey: 'settings.moments_tabs_position',
+      }"
+    />
   </section>
 </template>
 
 <style scoped lang="scss">
 .moments-page {
-  padding: var(--bew-space-2) var(--bew-space-5) var(--bew-space-12);
+  padding: 0 var(--bew-space-3) var(--bew-space-10);
 }
 .moments-layout {
   display: grid;
   justify-content: center;
   align-items: start;
-  column-gap: var(--bew-space-6);
-  row-gap: var(--bew-space-6);
+  gap: var(--moments-gap);
   width: 100%;
-  grid-template-columns: auto;
+  margin-inline: auto;
+  grid-template-columns: var(--moments-center-width);
   grid-template-areas:
-    "header"
-    "center";
+    'header'
+    'center';
 }
 .moments-layout--with-sidebar {
-  grid-template-columns: 248px auto;
+  grid-template-columns: var(--moments-sidebar-width) var(--moments-center-width);
   grid-template-areas:
-    ". header"
-    "sidebar center";
+    '. header'
+    'sidebar center';
 }
 .moments-layout--with-rightbar {
-  grid-template-columns: auto 248px;
+  grid-template-columns: var(--moments-center-width) var(--moments-sidebar-width);
   grid-template-areas:
-    "header ."
-    "center rightbar";
+    'header .'
+    'center rightbar';
 }
 .moments-layout--with-sidebar.moments-layout--with-rightbar {
-  grid-template-columns: 248px auto 248px;
+  grid-template-columns: var(--moments-sidebar-width) var(--moments-center-width) var(
+      --moments-sidebar-width
+    );
   grid-template-areas:
-    ". header ."
-    "sidebar center rightbar";
+    '. header .'
+    'sidebar center rightbar';
+}
+.moments-left {
+  grid-area: sidebar;
+}
+.moments-right {
+  grid-area: rightbar;
 }
 .moments-center {
   grid-area: center;
@@ -4745,587 +5337,46 @@ watch(
 .moments-feed {
   min-width: 0;
 }
-.moments-up-list {
-  display: flex;
-  align-items: stretch;
-  gap: 0;
-  margin-bottom: var(--bew-space-4);
-  padding: var(--bew-space-4);
-  border-radius: var(--bew-card-radius);
-  background: var(--bew-elevated);
-  box-shadow: none;
-}
-.moments-up-list__main {
-  position: relative;
-  min-width: 64px;
-  flex: 1 1 0;
-}
-.moments-up-list__start {
-  display: flex;
-  flex: 0 0 auto;
-  align-items: center;
-  gap: var(--bew-space-1);
-  margin-right: var(--bew-space-2);
-}
-.moments-up-list__scroller {
-  display: flex;
-  gap: var(--bew-space-1);
-  overflow-x: auto;
-  overflow-y: hidden;
-  overscroll-behavior-x: contain;
-  scrollbar-width: none;
-}
-.moments-up-list__scroller::-webkit-scrollbar {
-  display: none;
-}
-.moments-up-list__fade {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  z-index: 1;
-  width: 32px;
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity var(--bew-duration-fast) var(--bew-ease-standard);
-}
-.moments-up-list__fade--prev {
-  left: 0;
-  background: linear-gradient(90deg, var(--bew-elevated), transparent);
-}
-.moments-up-list__fade--visible {
-  opacity: 1;
-}
-.moments-up-list__arrow {
-  position: absolute;
-  top: 50%;
-  z-index: 2;
-  display: grid;
-  width: 28px;
-  height: 28px;
-  border: 0;
-  border-radius: 50%;
-  color: var(--bew-text-1);
-  background: color-mix(in oklab, var(--bew-elevated-solid, var(--bew-elevated)) 88%, var(--bew-text-1) 12%);
-  box-shadow: var(--bew-shadow-1, 0 2px 8px rgb(0 0 0 / 12%));
-  opacity: 0;
-  place-items: center;
-  pointer-events: none;
-  transform: translateY(-50%);
-  transition:
-    opacity var(--bew-duration-fast) var(--bew-ease-standard),
-    background-color var(--bew-duration-fast) var(--bew-ease-standard);
-  cursor: pointer;
-}
-.moments-up-list__arrow--prev {
-  left: 4px;
-}
-.moments-up-list__arrow--next {
-  right: 4px;
-}
-.moments-up-list:hover .moments-up-list__arrow,
-.moments-up-list:focus-within .moments-up-list__arrow {
-  opacity: 1;
-  pointer-events: auto;
-}
-.moments-up-list__arrow:hover {
-  background: color-mix(in oklab, var(--bew-elevated-solid, var(--bew-elevated)) 78%, var(--bew-text-1) 22%);
-}
-.moments-up-list__arrow:focus-visible {
-  outline: 2px solid var(--bew-theme-color);
-  outline-offset: 2px;
-  opacity: 1;
-  pointer-events: auto;
-}
-.moments-up-list__pinned {
-  display: flex;
-  flex: 0 0 auto;
-  align-items: center;
-  gap: var(--bew-space-1);
-  overflow: hidden;
-  background: transparent;
-  transition: width var(--bew-duration-moderate) var(--bew-ease-standard);
-}
-.moments-up-list__editor-placeholder {
-  display: inline-flex;
-  min-width: 80px;
-  min-height: 40px;
-  align-items: center;
-  justify-content: center;
-  padding: 0 var(--bew-space-2);
-  color: var(--bew-text-2);
-  font-size: var(--bew-font-size-caption);
-  font-weight: var(--bew-font-weight-medium);
-  line-height: var(--bew-line-height-caption);
-  white-space: nowrap;
-}
-.moments-up-list__divider {
-  flex: 0 0 auto;
-  width: 2px;
-  height: 28px;
-  margin: 0 var(--bew-space-1);
-  border-radius: var(--bew-radius-full);
-  background: color-mix(in oklab, var(--bew-border-color), transparent 24%);
-}
-.moments-up-list__item {
-  display: flex;
-  flex: 0 0 auto;
-  flex-direction: column;
-  align-items: center;
-  gap: var(--bew-space-1);
-  // 72px：48px 头像 + 上下留白后内容区 64px
-  width: 72px;
-  min-width: 72px;
-  padding: var(--bew-space-1);
-  border: 0;
-  border-radius: var(--bew-interactive-radius);
-  background: transparent;
-  color: inherit;
-  cursor: pointer;
-  font: inherit;
-  text-decoration: none;
-  transition:
-    color var(--bew-duration-fast) var(--bew-ease-standard),
-    transform var(--bew-duration-fast) var(--bew-ease-standard);
-}
-.moments-up-list__item:focus-visible {
-  outline: 2px solid var(--bew-theme-color);
-  outline-offset: 2px;
-}
-// hover 即选中态：光环与名称变色复用 active 样式，移开时平滑过渡
-@mixin up-item-selected {
-  .moments-up-list__name {
-    color: var(--bew-theme-color);
-  }
-
-  .moments-up-list__avatar > img,
-  .moments-up-list__avatar--all,
-  .moments-up-list__avatar--wanted {
-    box-shadow:
-      0 0 0 2px var(--bew-elevated),
-      0 0 0 4px var(--bew-theme-color);
-  }
-
-  .moments-up-list__avatar--all,
-  .moments-up-list__avatar--wanted {
-    border-color: var(--bew-theme-color);
-    color: #fff;
-    background: var(--bew-theme-color);
-  }
-}
-
-.moments-up-list__item--active,
-.moments-up-list__item:hover:not(:disabled) {
-  @include up-item-selected;
-}
-.moments-up-list__item--skeleton {
-  pointer-events: none;
-}
-.moments-up-list__avatar {
-  position: relative;
-  width: 48px;
-  height: 48px;
-  flex: 0 0 auto;
-}
-.moments-up-list__avatar > img,
-.moments-up-list__item--skeleton .moments-up-list__avatar {
-  display: block;
-  width: 48px;
-  height: 48px;
-  border-radius: 50%;
-  object-fit: cover;
-  background: var(--bew-fill-1);
-  transition: box-shadow var(--bew-duration-fast) var(--bew-ease-standard);
-}
-.moments-up-list__avatar--all,
-.moments-up-list__avatar--wanted {
-  display: grid;
-  place-items: center;
-  width: 48px;
-  height: 48px;
-  box-sizing: border-box;
-  border: 2px solid transparent;
-  border-radius: 50%;
-  color: var(--bew-theme-color);
-  background: var(--bew-theme-color-20);
-  transition:
-    color var(--bew-duration-fast) var(--bew-ease-standard),
-    background-color var(--bew-duration-fast) var(--bew-ease-standard),
-    border-color var(--bew-duration-fast) var(--bew-ease-standard),
-    box-shadow var(--bew-duration-fast) var(--bew-ease-standard);
-}
-.moments-up-list__item:disabled {
-  opacity: 0.45;
-  cursor: not-allowed;
-}
-.moments-up-list__all-icon,
-.moments-up-list__wanted-icon {
-  display: block;
-  width: 22px;
-  height: 22px;
-  line-height: 1;
-}
-.moments-up-list__dot {
-  position: absolute;
-  top: 0;
-  right: 0;
-  width: 10px;
-  height: 10px;
-  border: 2px solid var(--bew-elevated);
-  border-radius: 50%;
-  background: var(--bew-bili-pink);
-  box-sizing: border-box;
-}
-.moments-up-list__name {
-  display: block;
-  max-width: 100%;
-  overflow: hidden;
-  color: var(--bew-text-2);
-  font-size: var(--bew-font-size-caption);
-  font-weight: var(--bew-font-weight-medium);
-  line-height: var(--bew-line-height-caption);
-  text-align: center;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  transition: color var(--bew-duration-fast) var(--bew-ease-standard);
-}
-.moments-up-list__item--skeleton .moments-up-list__name {
-  width: 40px;
-  height: 12px;
-  border-radius: var(--bew-radius-sm);
-}
-.moments-sidebar,
-.moments-rightbar {
+/* 零高度粘性容器：按钮悬浮在动态流上方，不占用布局高度 */
+.moments-newer-bar {
   position: sticky;
   top: calc(var(--bew-top-bar-height, 64px) + var(--bew-space-3));
-  z-index: 7;
+  z-index: 6;
   display: flex;
-  width: 248px;
-  max-width: 100%;
-  max-height: calc(100dvh - var(--bew-top-bar-height, 64px) - var(--bew-space-6));
-  flex-direction: column;
-  gap: var(--bew-space-5);
-  min-width: 0;
-  overflow-x: hidden;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-}
-.moments-sidebar {
-  grid-area: sidebar;
-}
-.moments-rightbar {
-  grid-area: rightbar;
-}
-.moments-rightbar-placeholder {
-  min-height: 160px;
-  border-radius: var(--bew-panel-radius);
-  background: var(--bew-elevated);
-}
-.moments-user-card,
-.moments-live-card,
-.moments-sidebar-skeleton {
-  overflow: hidden;
-  border: 0;
-  border-radius: var(--bew-panel-radius);
-  background: var(--bew-elevated);
-  box-shadow: none;
-}
-.moments-user-card {
-  padding: var(--bew-space-4);
-}
-.moments-sidebar-editor-placeholder {
-  display: flex;
-  min-height: 72px;
-  align-items: center;
+  height: 0;
   justify-content: center;
-  color: var(--bew-text-2);
-  font-size: var(--bew-font-size-control);
-  font-weight: var(--bew-font-weight-semibold);
-  line-height: var(--bew-line-height-control);
-  text-align: center;
-}
-.moments-user-card__profile {
-  display: flex;
-  align-items: center;
-  gap: var(--bew-space-3);
-  color: inherit;
-  text-decoration: none;
-}
-.moments-user-card__profile > img {
-  flex: 0 0 auto;
-  width: 58px;
-  height: 58px;
-  border-radius: 50%;
-  background: var(--bew-fill-1);
-  object-fit: cover;
-}
-.moments-user-card__identity {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-  gap: var(--bew-space-2);
-}
-.moments-user-card__identity > strong {
-  overflow: hidden;
-  color: var(--bew-text-1);
-  font-size: var(--bew-font-size-heading);
-  font-weight: var(--bew-font-weight-medium);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.moments-user-card__badges {
-  display: flex;
-  align-items: center;
-  gap: var(--bew-space-1);
-}
-.moments-user-card__badges em,
-.moments-user-card__badges i {
-  display: inline-flex;
-  align-items: center;
-  height: 20px;
-  padding: 0 var(--bew-space-1);
-  border-radius: var(--bew-radius-half);
-  font-size: var(--bew-font-size-caption);
-  font-style: normal;
-  font-weight: var(--bew-font-weight-bold);
-  line-height: var(--bew-line-height-caption);
-}
-.moments-user-card__badges em {
-  color: #fff;
-  background: #fb7299;
-}
-.moments-user-card__badges i {
-  color: #fb7299;
-  border: 1px solid currentcolor;
-}
-// 统计区对齐 UserPanelPop 的 channel-info-item：竖线分隔、hover 变主题色、可跳转
-.moments-user-card__stats {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: var(--bew-space-2);
-  margin-top: var(--bew-space-4);
-}
-.moments-user-card__stat {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-  align-items: center;
-  gap: var(--bew-space-1);
-  color: inherit;
-  text-decoration: none;
-}
-.moments-user-card__stat:hover strong,
-.moments-user-card__stat:hover small {
-  color: var(--bew-theme-color);
-}
-.moments-user-card__stat strong {
-  overflow: hidden;
-  max-width: 100%;
-  color: var(--bew-text-1);
-  font-size: var(--bew-font-size-heading);
-  font-weight: var(--bew-font-weight-semibold);
-  text-overflow: ellipsis;
-  transition: color var(--bew-duration-normal) var(--bew-ease-standard);
-}
-.moments-user-card__stat small {
-  color: var(--bew-text-2);
-  font-size: var(--bew-font-size-caption);
-  font-weight: var(--bew-font-weight-semibold);
-  line-height: var(--bew-line-height-caption);
-  transition: color var(--bew-duration-normal) var(--bew-ease-standard);
-}
-.moments-publish-link {
-  display: flex;
-  align-items: center;
-  gap: var(--bew-space-2);
-  min-height: 44px;
-  padding: 0 var(--bew-space-4);
-  border: 0;
-  border-radius: var(--bew-panel-radius);
-  color: var(--bew-text-1);
-  background: var(--bew-elevated);
-  box-shadow: none;
-  font-size: var(--bew-font-size-body);
-  font-weight: var(--bew-font-weight-semibold);
-  line-height: var(--bew-line-height-body);
-  text-decoration: none;
-  transition:
-    color 0.2s ease,
-    border-color 0.2s ease,
-    background-color 0.2s ease;
-}
-.moments-publish-link > :last-child {
-  margin-left: auto;
-  color: var(--bew-text-3);
-}
-.moments-publish-link:hover {
-  color: var(--bew-text-1);
-  background: color-mix(in oklab, var(--bew-elevated-solid) 92%, var(--bew-text-1) 8%);
-}
-.moments-live-card {
-  display: flex;
-  min-height: 0;
-  flex: 1 1 auto;
-  flex-direction: column;
-  padding: var(--bew-space-4) 0 var(--bew-space-3);
-}
-.moments-live-card > header {
-  padding: 0 var(--bew-space-4) var(--bew-space-2);
-}
-.moments-live-card > header strong {
-  color: var(--bew-text-1);
-  font-size: var(--bew-font-size-title);
-  font-weight: var(--bew-font-weight-semibold);
-  line-height: var(--bew-line-height-title);
-}
-.moments-live-card > header span {
-  color: var(--bew-text-3);
-  font-weight: var(--bew-font-weight-medium);
-}
-.moments-live-card__list {
-  display: flex;
-  /* 五个 72px 直播项加四个 4px 间距，超出后在卡片内滚动。 */
-  max-height: 376px;
-  min-height: 0;
-  flex: 1 1 auto;
-  flex-direction: column;
-  gap: var(--bew-space-1);
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  padding-inline: var(--bew-space-4);
-}
-.moments-live-card__list > a {
-  display: flex;
-  align-items: center;
-  gap: var(--bew-space-3);
-  height: 72px;
-  min-width: 0;
-  flex: 0 0 72px;
-  padding: var(--bew-space-2);
-  border-radius: var(--bew-interactive-radius);
-  color: inherit;
-  text-decoration: none;
-  transition: background-color 0.18s ease;
-}
-.moments-live-card__list > a:hover {
-  background: var(--bew-fill-1);
-}
-.moments-live-card__avatar {
-  position: relative;
-  flex: 0 0 auto;
-  width: 48px;
-  height: 54px;
-}
-.moments-live-card__avatar img {
-  display: block;
-  width: 48px;
-  height: 48px;
-  border-radius: 50%;
-  background: var(--bew-fill-1);
-  object-fit: cover;
-}
-.moments-live-card__avatar em {
-  position: absolute;
-  left: 50%;
-  bottom: 0;
-  display: inline-flex;
-  align-items: center;
-  height: 16px;
-  padding: 0 var(--bew-space-2);
-  border-radius: var(--bew-radius-full);
-  color: #fff;
-  background: var(--bew-theme-color);
-  font-size: var(--bew-font-size-caption);
-  font-style: normal;
-  line-height: var(--bew-line-height-caption);
-  transform: translateX(-50%);
-  white-space: nowrap;
-}
-.moments-live-card__avatar em::after {
-  position: absolute;
-  inset: -3px;
-  border: 1px solid var(--bew-theme-color);
-  border-radius: inherit;
-  content: "";
   pointer-events: none;
-  animation: moments-live-pulse 1.05s ease-out infinite;
 }
-.moments-live-card__info {
-  display: flex;
-  min-width: 0;
-  flex-direction: column;
-  gap: var(--bew-space-1);
-}
-.moments-live-card__info strong,
-.moments-live-card__info small {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.moments-live-card__info strong {
-  color: var(--bew-text-1);
-  font-size: var(--bew-font-size-body);
-  font-weight: var(--bew-font-weight-semibold);
-  line-height: var(--bew-line-height-body);
-}
-.moments-live-card__info small {
-  color: var(--bew-text-3);
-  font-size: var(--bew-font-size-control);
-  line-height: var(--bew-line-height-control);
-}
-.moments-sidebar-skeleton {
-  padding: var(--bew-space-4);
-}
-.moments-sidebar-skeleton__profile {
-  display: flex;
+.moments-newer-bar__button {
+  display: inline-flex;
   align-items: center;
-  gap: var(--bew-space-3);
+  gap: var(--bew-space-1);
+  height: fit-content;
+  max-width: calc(100% - var(--bew-space-4));
+  padding: var(--bew-space-1) var(--bew-space-3);
+  border: 1px solid var(--bew-border-color);
+  border-radius: var(--bew-badge-radius);
+  background-color: var(--bew-elevated);
+  color: var(--bew-text-1);
+  font-size: var(--bew-font-size-caption);
+  font-weight: var(--bew-font-weight-medium);
+  box-shadow: var(--bew-shadow-2);
+  cursor: pointer;
+  pointer-events: auto;
+  transition: background-color var(--bew-duration-fast, 150ms) var(--bew-ease-standard, ease);
 }
-.moments-sidebar-skeleton__avatar {
-  width: 58px;
-  height: 58px;
-  border-radius: 50%;
+.moments-newer-bar__button:hover:not(:disabled) {
+  background-color: var(--bew-fill-2);
 }
-.moments-sidebar-skeleton__name {
-  width: 104px;
-  height: 17px;
-  border-radius: var(--bew-radius-half);
+.moments-newer-bar__button:disabled {
+  cursor: wait;
+  opacity: 0.72;
 }
-.moments-sidebar-skeleton__stats {
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
-  gap: var(--bew-space-4);
-  margin-top: var(--bew-space-5);
+.moments-newer-bar__button--live {
+  border-color: var(--bew-theme-color-40);
 }
-.moments-sidebar-skeleton__stats > span {
-  height: 34px;
-  border-radius: var(--bew-radius-md);
-}
-.moments-sidebar-skeleton__button {
-  display: block;
-  height: 44px;
-  margin-top: var(--bew-space-4);
-  border-radius: var(--bew-radius-lg);
-}
-.moments-sidebar-skeleton__live {
-  display: flex;
-  flex-direction: column;
-  gap: var(--bew-space-2);
-  margin-top: var(--bew-space-4);
-}
-.moments-sidebar-skeleton__live > span {
-  height: 54px;
-  border-radius: var(--bew-radius-lg);
-}
-@keyframes moments-live-pulse {
-  0% {
-    opacity: 0.75;
-    transform: scale(0.94);
-  }
-  70%,
-  100% {
-    opacity: 0;
-    transform: scale(1.14);
-  }
+.moments-newer-bar__live-icon {
+  color: var(--bew-theme-color);
 }
 .moments-page__initial-loading {
   position: relative;
@@ -5340,7 +5391,7 @@ watch(
 .moments-skeleton-column {
   display: flex;
   flex-direction: column;
-  gap: var(--bew-space-5);
+  gap: var(--moments-row-gap);
   width: 100%;
   max-width: 100%;
   min-width: 0;
@@ -5353,7 +5404,7 @@ watch(
   background: color-mix(in oklab, var(--bew-elevated), transparent 42%);
   box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--bew-border-color), transparent 72%);
 }
-.moments-skeleton-block {
+.moments-page :deep(.moments-skeleton-block) {
   background: linear-gradient(
     100deg,
     color-mix(in oklab, var(--bew-fill-1), transparent 24%) 25%,
@@ -5439,20 +5490,27 @@ watch(
 .moments-filter-header {
   position: relative;
   grid-area: header;
-  display: grid;
-  grid-template-columns: minmax(0, max-content);
-  justify-content: start;
+  display: flex;
+  justify-content: flex-start;
   justify-self: start;
   align-items: center;
+  gap: var(--bew-space-3);
   width: 100%;
   min-width: 0;
 }
+// 过滤入口紧跟在类型标签栏右侧，居中时两者作为一组居中
 .moments-filter-header--center {
   justify-content: center;
 }
 
 .moments-filter-panel {
+  flex: 0 1 auto;
+  min-width: 0;
   max-width: 100%;
+}
+
+.moments-filter-entry {
+  flex-shrink: 0;
 }
 .moments-filter-scroll {
   height: 100%;
@@ -5477,11 +5535,6 @@ watch(
     max-width: 100%;
   }
 }
-@media (max-width: 600px) {
-  .moments-filter-header {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
 .moments-grid {
   display: grid;
   width: 100%;
@@ -5496,8 +5549,7 @@ watch(
   max-width: 100%;
   min-width: 0;
   flex-direction: column;
-  /* 与 JS 的 GRID_GAP 一致 */
-  gap: var(--bew-space-5);
+  gap: var(--moments-row-gap);
 }
 .moments-grid :deep(.moment-card) {
   width: 100%;
@@ -5542,13 +5594,13 @@ watch(
   visibility: hidden;
   opacity: 0;
   overflow-anchor: none;
-  transition: opacity 0.16s ease;
+  transition: opacity var(--bew-duration-fast) var(--bew-ease-standard);
 }
 .moments-page__loading.is-visible {
   visibility: visible;
   opacity: 1;
 }
-.moments-wanted-load-more {
+.moments-load-more {
   display: flex;
   align-items: center;
   justify-content: center;
@@ -5572,7 +5624,7 @@ watch(
     border-color var(--bew-duration-normal) var(--bew-ease-standard),
     opacity var(--bew-duration-normal) var(--bew-ease-standard);
 }
-.moments-wanted-load-more:hover {
+.moments-load-more:hover {
   color: #fff;
   border-color: var(--bew-theme-color);
   background: var(--bew-theme-color);
@@ -5588,6 +5640,11 @@ watch(
 }
 .moments-page__empty p {
   margin: 0;
+}
+.moments-page__empty-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--bew-space-2);
 }
 .moment-detail-frame {
   position: relative;
@@ -5624,7 +5681,7 @@ watch(
   font-size: var(--bew-font-size-control);
   pointer-events: auto;
   opacity: 1;
-  transition: opacity 0.18s ease;
+  transition: opacity var(--bew-duration-fast) var(--bew-ease-standard);
 }
 .moment-detail-frame__loading-icon {
   width: 36px;
@@ -5701,7 +5758,7 @@ watch(
   font-weight: var(--bew-font-weight-semibold);
   line-height: var(--bew-line-height-control);
   opacity: 0.92;
-  transition: opacity 0.2s ease;
+  transition: opacity var(--bew-duration-fast) var(--bew-ease-standard);
 }
 .moment-detail-actions__open:hover {
   opacity: 1;
@@ -5744,7 +5801,6 @@ watch(
   transform-origin: center center;
   transition: transform 0.12s ease-out;
   user-select: none;
-  -webkit-user-drag: none;
   cursor: zoom-in;
 }
 .moment-image-viewer__image.is-zoomed {
@@ -5770,30 +5826,62 @@ watch(
   font-family: inherit;
   cursor: pointer;
 }
-.moment-image-viewer__close:hover,
-.moment-image-viewer__nav:hover,
 .moment-image-viewer__toolbar button:hover {
   background: rgb(0 0 0 / 72%);
 }
+// 关闭、切换按钮与计数器的位置和外观对齐 B 站原生查看器（bili-photoswipe）
+.moment-image-viewer__close,
+.moment-image-viewer__nav {
+  width: 42px;
+  height: 42px;
+  border-radius: 50%;
+  background: rgb(0 0 0 / 58%);
+  font-size: var(--bew-icon-size-md);
+}
+.moment-image-viewer__close:hover,
+.moment-image-viewer__nav:hover {
+  color: var(--brand_pink, #f69);
+}
 .moment-image-viewer__close {
   position: absolute;
-  top: 20px;
-  left: 20px;
+  top: 16px;
+  right: 16px;
   z-index: 4;
-  width: 44px;
-  height: 44px;
-  border-radius: 50%;
-  font-size: var(--bew-icon-size-lg);
+  opacity: 0.85;
+}
+.moment-image-viewer__close:hover {
+  opacity: 1;
+}
+// 关闭按钮置于底部工具栏上方，并为其预留图片区域
+.moment-image-viewer.is-close-bottom .moment-image-viewer__close {
+  top: auto;
+  right: auto;
+  left: 50%;
+  bottom: 84px;
+  transform: translateX(-50%);
+}
+.moment-image-viewer.is-close-bottom .moment-image-viewer__stage {
+  padding-bottom: 140px;
+}
+.moment-image-viewer__counter {
+  position: absolute;
+  top: 20px;
+  left: 16px;
+  z-index: 4;
+  height: 30px;
+  display: flex;
+  align-items: center;
+  font-size: var(--bew-font-size-control);
+  line-height: var(--bew-line-height-control);
+  font-variant-numeric: tabular-nums;
+  text-shadow: 1px 1px 3px #4f4f4f;
+  opacity: 0.85;
+  user-select: none;
 }
 .moment-image-viewer__nav {
   position: absolute;
-  top: 50%;
+  top: calc(50% - 50px);
   z-index: 4;
-  width: 44px;
-  height: 56px;
-  border-radius: var(--bew-radius-md);
-  transform: translateY(-50%);
-  font-size: var(--bew-icon-size-xl);
   line-height: 1;
 }
 .moment-image-viewer__nav--prev {
@@ -5825,18 +5913,24 @@ watch(
   background: transparent;
   font-size: var(--bew-icon-size-md);
 }
-.moment-image-viewer__counter,
 .moment-image-viewer__zoom {
   min-width: 48px;
   text-align: center;
   font-size: var(--bew-font-size-control);
   font-variant-numeric: tabular-nums;
+  width: 64px;
+  height: 30px;
+  padding: 0 var(--bew-space-1);
+  border: 0;
+  border-radius: var(--bew-radius-full);
+  outline: none;
+  color: inherit;
+  background: transparent;
+  transition: background-color var(--bew-duration-fast) var(--bew-ease-standard);
 }
-.moment-image-viewer__divider {
-  width: 1px;
-  height: 24px;
-  margin: 0 var(--bew-space-1);
-  background: rgb(255 255 255 / 24%);
+.moment-image-viewer__zoom:hover,
+.moment-image-viewer__zoom:focus {
+  background: rgb(255 255 255 / 14%);
 }
 @media (max-width: 640px) {
   .moment-image-viewer__stage {
@@ -5846,8 +5940,7 @@ watch(
     top: auto;
     bottom: 24px;
     width: 36px;
-    height: 42px;
-    transform: none;
+    height: 36px;
   }
 }
 @keyframes moment-shimmer {

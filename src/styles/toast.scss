@@ -25,13 +25,7 @@
   padding: var(--bew-space-3);
   gap: var(--bew-space-2);
   align-items: flex-start;
-  color: var(--bew-text-1);
-  background: var(--bew-elevated-solid);
-  background: color-mix(in oklab, var(--bew-elevated-solid) 90%, transparent);
-  border: 1px solid var(--bew-border-color);
-  border-radius: var(--bew-panel-radius, 12px);
-  box-shadow: var(--bew-shadow-edge-glow-1), var(--bew-shadow-3);
-  backdrop-filter: var(--bew-filter-glass-1);
+  // 背景、边框、圆角、阴影和毛玻璃由 toastClassName 中的 .bew-popover-surface 提供。
   font-family: inherit;
   overflow: hidden;
 
@@ -46,8 +40,8 @@
   }
 
   &.Vue-Toastification__toast--warning {
-    --bew-toast-accent: var(--bew-warning-color);
-    --bew-toast-accent-soft: var(--bew-warning-color-20);
+    --bew-toast-accent: var(--bew-warning-text-color);
+    --bew-toast-accent-soft: var(--bew-warning-color-10);
   }
 
   &.Vue-Toastification__toast--error {
@@ -56,10 +50,10 @@
   }
 
   .Vue-Toastification__icon {
-    width: 18px;
-    height: 18px;
-    flex: 0 0 18px;
-    margin: 1px 0 0;
+    width: var(--bew-icon-size-md);
+    height: var(--bew-icon-size-md);
+    flex: 0 0 var(--bew-icon-size-md);
+    margin: var(--bew-space-0-5) 0 0;
     color: var(--bew-toast-accent);
     filter: drop-shadow(0 2px 5px var(--bew-toast-accent-soft));
   }
@@ -76,6 +70,30 @@
     white-space: pre-wrap;
   }
 
+  .bewly-toast__content {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: var(--bew-space-1);
+  }
+
+  .bewly-toast__action {
+    padding: 0;
+    color: var(--bew-theme-color);
+    background: none;
+    border: 0;
+    font: inherit;
+    font-size: var(--bew-font-size-control);
+    font-weight: var(--bew-font-weight-semibold);
+    line-height: var(--bew-line-height-control);
+    cursor: pointer;
+
+    &:hover,
+    &:focus-visible {
+      text-decoration: underline;
+    }
+  }
+
   .Vue-Toastification__close-button.bewly-toast__close {
     display: inline-flex;
     width: 24px;
@@ -83,7 +101,8 @@
     flex: 0 0 24px;
     align-items: center;
     justify-content: center;
-    margin: calc(var(--bew-space-0-5) * -1) calc(var(--bew-space-0-5) * -1) calc(var(--bew-space-0-5) * -1) 0;
+    margin: calc(var(--bew-space-0-5) * -1) calc(var(--bew-space-0-5) * -1)
+      calc(var(--bew-space-0-5) * -1) 0;
     padding: 0;
     color: var(--bew-text-2);
     background: var(--bew-fill-1);
@@ -117,7 +136,8 @@
 }
 
 .bewly-toast-enter-active {
-  animation: bewly-toast-in var(--bew-duration-moderate, 300ms) var(--bew-ease-emphasized, ease) both;
+  animation: bewly-toast-in var(--bew-duration-moderate, 300ms) var(--bew-ease-emphasized, ease)
+    both;
 }
 
 .bewly-toast-leave-active:not(.disable-transition) {

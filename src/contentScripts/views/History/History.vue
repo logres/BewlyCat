@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { formatDate, useDateFormat } from '@vueuse/core'
+import { formatDate, useDebounceFn, useEventListener } from '@vueuse/core'
 import { useI18n } from 'vue-i18n'
 
 import Icon from '~/components/Icon.vue'
-import LiquidSegmentIndicator from '~/components/LiquidSegmentIndicator.vue'
+import SegmentIndicator from '~/components/SegmentIndicator.vue'
 import type { Video } from '~/components/VideoCard/types'
 import VideoCardGrid from '~/components/VideoCardGrid.vue'
 import { useBewlyApp } from '~/composables/useAppProvider'
@@ -12,8 +12,9 @@ import { historyLayout, settings } from '~/logic'
 import type { HistoryResult, List as HistoryItem } from '~/models/history/history'
 import { Business } from '~/models/history/history'
 import type { HistorySearchResult } from '~/models/video/historySearch'
+import { animateListRemoval } from '~/utils/animateListRemoval'
 import api from '~/utils/api'
-import { calcCurrentTime } from '~/utils/dataFormatter'
+import { calcCurrentTime, formatUnixDate, formatUnixDateTime } from '~/utils/dataFormatter'
 import { getHistoryUrl } from '~/utils/history'
 import { getCSRF, removeHttpFromUrl } from '~/utils/main'
 
@@ -22,11 +23,18 @@ const { confirm: showConfirmDialog } = useConfirmDialog()
 
 const isLoading = ref<boolean>()
 const noMoreContent = ref<boolean>(false)
-const historyList = reactive<Array<HistoryItem>>([])
+const historyList = shallowRef<Array<HistoryItem>>([])
+const historyListRef = ref<HTMLElement | null>(null)
+const historyGridRefs = new Map<string, { refreshGeometry?: () => void }>()
+const dateGroupElements = new Map<string, HTMLElement>()
+const dateGroupElementDates = new WeakMap<Element, string>()
+const dateGroupHeights = new Map<string, number>()
+let dateGroupResizeObserver: ResizeObserver | undefined
 const currentPageNum = ref<number>(1)
 const keyword = ref<string>()
 let activeKeyword = ''
 let requestVersion = 0
+let hasFilledViewport = false
 let disposed = false
 const historyStatus = ref<boolean>()
 const { handlePageRefresh, handleReachBottom, haveScrollbar } = useBewlyApp()
@@ -41,12 +49,12 @@ function getHistoryItemKey(item: HistoryItem) {
 }
 
 function transformHistoryItem(item: HistoryItem): Video {
-  const isVideo = item.history.business === Business.ARCHIVE || item.history.business === Business.PGC
+  const isVideo =
+    item.history.business === Business.ARCHIVE || item.history.business === Business.PGC
   let playbackProgress: number | undefined
   if (isVideo) {
-    const percentage = item.progress === -1
-      ? 100
-      : item.duration > 0 ? (item.progress / item.duration) * 100 : 0
+    const percentage =
+      item.progress === -1 ? 100 : item.duration > 0 ? (item.progress / item.duration) * 100 : 0
     playbackProgress = Number.isFinite(percentage) ? Math.min(100, Math.max(0, percentage)) : 0
   }
 
@@ -61,18 +69,24 @@ function transformHistoryItem(item: HistoryItem): Video {
     epid: item.history.epid || undefined,
     roomid: item.history.business === Business.LIVE ? item.history.oid : undefined,
     liveStatus: item.live_status,
-    badge: item.history.business === Business.PGC || item.history.business === Business.LIVE
-      ? {
-          text: item.history.business === Business.PGC ? t('history.pgc') : t('history.livestreaming'),
-          bgColor: 'var(--bew-theme-color)',
-          color: 'white',
-        }
-      : undefined,
+    badge:
+      item.history.business === Business.PGC || item.history.business === Business.LIVE
+        ? {
+            text:
+              item.history.business === Business.PGC
+                ? t('history.pgc')
+                : t('history.livestreaming'),
+            bgColor: 'var(--bew-theme-color)',
+            color: 'white',
+          }
+        : undefined,
     durationStr: isVideo
       ? `${calcCurrentTime(item.progress === -1 ? item.duration : Math.max(0, item.progress))} / ${calcCurrentTime(item.duration)}`
       : undefined,
     playbackProgress,
     capsuleText: formatDate(new Date(item.view_at * 1000), 'HH:mm:ss'),
+    // 稿件为子分区名，直播为直播分区名
+    category: item.tag_name || undefined,
     author: {
       name: item.author_name || item.title,
       authorFace: item.author_face || item.cover,
@@ -84,27 +98,126 @@ function transformHistoryItem(item: HistoryItem): Video {
 }
 
 const historyGroups = computed(() => {
-  if (historyLayout.value !== 'grid')
-    return [{ date: 'list', items: historyList }]
+  if (historyLayout.value !== 'grid') return []
 
   const groups = new Map<string, HistoryItem[]>()
-  for (const item of historyList) {
-    const date = formatDate(new Date(item.view_at * 1000), 'YYYY-MM-DD')
+  for (const item of historyList.value) {
+    const date = formatUnixDate(item.view_at)
     const items = groups.get(date)
-    if (items)
-      items.push(item)
-    else
-      groups.set(date, [item])
+    if (items) items.push(item)
+    else groups.set(date, [item])
   }
   return Array.from(groups, ([date, items]) => ({ date, items }))
 })
 
-watch(historyLayout, async () => {
-  await nextTick()
-  if (getCSRF() && !isLoading.value && !noMoreContent.value && historyList.length && !await haveScrollbar()) {
+function refreshSubsequentDateGrids(startIndex: number) {
+  const groups = historyGroups.value
+  for (let i = startIndex; i < groups.length; i++) {
+    historyGridRefs.get(groups[i].date)?.refreshGeometry?.()
+  }
+}
+
+function ensureDateGroupResizeObserver() {
+  if (dateGroupResizeObserver || typeof ResizeObserver === 'undefined')
+    return dateGroupResizeObserver
+
+  dateGroupResizeObserver = new ResizeObserver((entries) => {
+    let earliestChangedIndex = Infinity
+    for (const entry of entries) {
+      const date = dateGroupElementDates.get(entry.target)
+      if (!date) continue
+      const nextHeight = entry.borderBoxSize?.[0]?.blockSize ?? entry.contentRect.height
+      const previousHeight = dateGroupHeights.get(date)
+      dateGroupHeights.set(date, nextHeight)
+      if (previousHeight === undefined || Math.abs(nextHeight - previousHeight) <= 1) continue
+      const index = historyGroups.value.findIndex((group) => group.date === date)
+      if (index !== -1 && index < earliestChangedIndex) earliestChangedIndex = index
+    }
+    // 仅刷新位于变化分组之后的日期网格，尾部追加日期或末组增高不会波及前面的分组
+    if (earliestChangedIndex < Infinity) refreshSubsequentDateGrids(earliestChangedIndex + 1)
+  })
+  return dateGroupResizeObserver
+}
+
+function setHistoryGridRef(date: string, instance: unknown) {
+  if (
+    instance &&
+    typeof instance === 'object' &&
+    'refreshGeometry' in instance &&
+    typeof (instance as { refreshGeometry?: unknown }).refreshGeometry === 'function'
+  ) {
+    historyGridRefs.set(date, instance as { refreshGeometry: () => void })
+  } else {
+    historyGridRefs.delete(date)
+  }
+}
+
+function setDateGroupElement(date: string, element: unknown) {
+  const previous = dateGroupElements.get(date)
+  if (previous === element) return
+  if (previous) {
+    dateGroupResizeObserver?.unobserve(previous)
+    dateGroupElements.delete(date)
+    dateGroupHeights.delete(date)
+  }
+  if (!(element instanceof HTMLElement)) return
+  dateGroupElements.set(date, element)
+  dateGroupElementDates.set(element, date)
+  ensureDateGroupResizeObserver()?.observe(element)
+}
+
+// 前置日期整组被删空时，后续日期分组整体上移但自身尺寸不变，需主动刷新它们的顶部坐标缓存
+watch(
+  () => historyGroups.value.map((group) => group.date),
+  (dates, prevDates) => {
+    if (!prevDates || !dates.length) return
+    let firstChanged = 0
+    while (
+      firstChanged < dates.length &&
+      firstChanged < prevDates.length &&
+      dates[firstChanged] === prevDates[firstChanged]
+    ) {
+      firstChanged++
+    }
+    if (firstChanged < dates.length && firstChanged < prevDates.length) {
+      refreshSubsequentDateGrids(firstChanged)
+    }
+  },
+  { flush: 'post' },
+)
+
+async function fillViewportIfNeeded() {
+  if (
+    disposed ||
+    !getCSRF() ||
+    isLoading.value ||
+    noMoreContent.value ||
+    !historyList.value.length
+  ) {
+    return
+  }
+
+  if (!(await haveScrollbar())) {
+    hasFilledViewport = false
     void loadHistory()
   }
-}, { flush: 'post' })
+}
+
+watch(
+  historyLayout,
+  async () => {
+    hasFilledViewport = false
+    await nextTick()
+    void fillViewportIfNeeded()
+  },
+  { flush: 'post' },
+)
+
+const handleWindowResize = useDebounceFn(() => {
+  void fillViewportIfNeeded()
+}, 200)
+
+useEventListener(window, 'resize', handleWindowResize)
 
 const HistoryBusiness = computed(() => {
   return Business
@@ -120,6 +233,11 @@ onMounted(() => {
 onBeforeUnmount(() => {
   disposed = true
   requestVersion++
+  dateGroupResizeObserver?.disconnect()
+  dateGroupResizeObserver = undefined
+  historyGridRefs.clear()
+  dateGroupElements.clear()
+  dateGroupHeights.clear()
 })
 
 function initPageAction() {
@@ -128,8 +246,7 @@ function initPageAction() {
 }
 
 async function loadHistory(): Promise<void> {
-  if (disposed || isLoading.value || noMoreContent.value)
-    return
+  if (disposed || isLoading.value || noMoreContent.value) return
 
   const version = requestVersion
   const searchKeyword = activeKeyword
@@ -137,37 +254,40 @@ async function loadHistory(): Promise<void> {
 
   try {
     while (true) {
-      if (version !== requestVersion)
-        return
+      if (version !== requestVersion) return
       const res: HistoryResult | HistorySearchResult = searchKeyword
         ? await api.history.searchHistoryList({ pn: currentPageNum.value, keyword: searchKeyword })
-        : await api.history.getHistoryList({ type: 'all', view_at: historyList.at(-1)?.view_at ?? 0 })
-      if (version !== requestVersion || res.code !== 0)
-        return
+        : await api.history.getHistoryList({
+            type: 'all',
+            view_at: historyList.value.at(-1)?.view_at ?? 0,
+          })
+      if (version !== requestVersion || res.code !== 0) return
 
-      historyList.push(...res.data.list as HistoryItem[])
+      const incomingItems = res.data.list as HistoryItem[]
+      if (incomingItems.length > 0) {
+        historyList.value = [...historyList.value, ...incomingItems]
+      }
       // 成功后再推进页码，失败重试仍请求同一页。
-      if (searchKeyword)
-        currentPageNum.value++
-      noMoreContent.value = res.data.list.length < 20
-      if (noMoreContent.value || await haveScrollbar())
+      if (searchKeyword) currentPageNum.value++
+      noMoreContent.value = incomingItems.length < 20
+      if (noMoreContent.value || hasFilledViewport) return
+      if (await haveScrollbar()) {
+        hasFilledViewport = true
         return
+      }
     }
-  }
-  catch (error) {
-    if (version === requestVersion)
-      console.error('加载历史记录失败:', error)
-  }
-  finally {
-    if (version === requestVersion)
-      isLoading.value = false
+  } catch (error) {
+    if (version === requestVersion) console.error('加载历史记录失败:', error)
+  } finally {
+    if (version === requestVersion) isLoading.value = false
   }
 }
 
 function resetHistory() {
   requestVersion++
+  hasFilledViewport = false
   isLoading.value = false
-  historyList.length = 0
+  historyList.value = []
   currentPageNum.value = 1
   noMoreContent.value = false
   void loadHistory()
@@ -180,84 +300,85 @@ function handleSearch() {
 }
 
 function deleteHistoryItem(historyItem: HistoryItem) {
-  api.history.deleteHistoryItem({
-    kid: `${historyItem.history.business}_${historyItem.history.oid}`,
-    csrf: getCSRF(),
-  })
+  api.history
+    .deleteHistoryItem({
+      kid: `${historyItem.history.business}_${historyItem.history.oid}`,
+      csrf: getCSRF(),
+    })
     .then((res) => {
       if (res.code === 0) {
-        const index = historyList.indexOf(historyItem)
-        if (index !== -1)
-          historyList.splice(index, 1)
+        const index = historyList.value.indexOf(historyItem)
+        if (index !== -1) {
+          const commitRemoval = () => {
+            historyList.value = historyList.value.filter((_, i) => i !== index)
+            hasFilledViewport = false
+            void fillViewportIfNeeded()
+          }
+          if (historyLayout.value !== 'grid') {
+            animateListRemoval(historyListRef.value, getHistoryItemKey(historyItem), commitRemoval)
+          } else {
+            commitRemoval()
+          }
+        }
       }
     })
 }
 
 function getHistoryItemCover(item: HistoryItem) {
   if (item.history.business === 'article' || item.history.business === 'article-list') {
-    if (item.covers)
-      return removeHttpFromUrl(`${item.covers[0]}`)
+    if (item.covers) return removeHttpFromUrl(`${item.covers[0]}`)
   }
 
   return removeHttpFromUrl(item.cover)
 }
 
 function getHistoryPauseStatus() {
-  api.history.getHistoryPauseStatus()
-    .then((res) => {
-      if (res.code === 0)
-        historyStatus.value = res.data
-    })
+  api.history.getHistoryPauseStatus().then((res) => {
+    if (res.code === 0) historyStatus.value = res.data
+  })
 }
 
 function setHistoryPauseStatus(isPause: boolean) {
-  api.history.setHistoryPauseStatus({
-    csrf: getCSRF(),
-    switch: isPause,
-  })
+  api.history
+    .setHistoryPauseStatus({
+      csrf: getCSRF(),
+      switch: isPause,
+    })
     .then((res) => {
-      if (res.code === 0)
-        getHistoryPauseStatus()
+      if (res.code === 0) getHistoryPauseStatus()
     })
 }
 
 function clearAllHistory() {
-  api.history.clearAllHistory({
-    csrf: getCSRF(),
-  })
+  api.history
+    .clearAllHistory({
+      csrf: getCSRF(),
+    })
     .then((res) => {
       if (res.code === 0) {
         requestVersion++
+        hasFilledViewport = false
         isLoading.value = false
         noMoreContent.value = true
         currentPageNum.value = 1
-        historyList.length = 0
+        historyList.value = []
       }
     })
 }
 
 async function handleClearAllWatchHistory() {
-  const result = await showConfirmDialog(
-    t('history.clear_all_watch_history_confirm'),
-  )
-  if (result)
-    clearAllHistory()
+  const result = await showConfirmDialog(t('history.clear_all_watch_history_confirm'))
+  if (result) clearAllHistory()
 }
 
 async function handlePauseWatchHistory() {
-  const result = await showConfirmDialog(
-    t('history.pause_watch_history_confirm'),
-  )
-  if (result)
-    setHistoryPauseStatus(true)
+  const result = await showConfirmDialog(t('history.pause_watch_history_confirm'))
+  if (result) setHistoryPauseStatus(true)
 }
 
 async function handleTurnOnWatchHistory() {
-  const result = await showConfirmDialog(
-    t('history.turn_on_watch_history_confirm'),
-  )
-  if (result)
-    setHistoryPauseStatus(false)
+  const result = await showConfirmDialog(t('history.turn_on_watch_history_confirm'))
+  if (result) setHistoryPauseStatus(false)
 }
 
 function jumpToLoginPage() {
@@ -275,12 +396,11 @@ function jumpToLoginPage() {
         <div
           class="bew-segment-control bew-segment-control--surface"
           :class="{
-            'bew-segment-control--static': !settings.enableLiquidSegmentIndicator,
             'bew-segment-control--solid': !settings.enableFrostedGlass,
           }"
           shrink-0
         >
-          <LiquidSegmentIndicator v-if="settings.enableLiquidSegmentIndicator" :active-key="historyLayout" />
+          <SegmentIndicator :active-key="historyLayout" />
           <button
             v-for="layout in layoutIcons"
             :key="layout.value"
@@ -302,13 +422,18 @@ function jumpToLoginPage() {
         </div>
       </div>
       <!-- Each date row grows with its card grid, keeping the timeline aligned. -->
-      <div :class="{ 'history-grid': historyLayout === 'grid' }">
-        <div v-for="group in historyGroups" :key="group.date" class="history-date-group">
-          <div v-if="historyLayout === 'grid'" class="history-date">
+      <div v-if="historyLayout === 'grid'" class="history-grid">
+        <div
+          v-for="group in historyGroups"
+          :key="group.date"
+          :ref="(el) => setDateGroupElement(group.date, el)"
+          class="history-date-group"
+        >
+          <div class="history-date">
             <time :datetime="group.date">{{ group.date }}</time>
           </div>
           <VideoCardGrid
-            v-if="historyLayout === 'grid'"
+            :ref="(instance) => setHistoryGridRef(group.date, instance)"
             class="history-cards"
             :state-key="`history:${group.date}`"
             :items="group.items"
@@ -321,6 +446,7 @@ function jumpToLoginPage() {
             :more-btn="false"
             hide-watched-badge
             disable-content-visibility
+            always-recycle-cards
             cover-top-left-always-visible
           >
             <template #coverTopLeft="{ item }">
@@ -335,256 +461,249 @@ function jumpToLoginPage() {
               </button>
             </template>
           </VideoCardGrid>
-          <TransitionGroup v-else name="list" tag="div">
-            <ALink
-              v-for="historyItem in group.items"
-              :key="getHistoryItemKey(historyItem)"
-              type="videoCard"
-              :href="getHistoryUrl(historyItem)"
-              block
-              class="group history-card"
-              flex
-              cursor-pointer
+        </div>
+      </div>
+      <div v-else ref="historyListRef" class="removable-list-group">
+        <ALink
+          v-for="historyItem in historyList"
+          :key="getHistoryItemKey(historyItem)"
+          :data-list-key="getHistoryItemKey(historyItem)"
+          type="videoCard"
+          :href="getHistoryUrl(historyItem)"
+          block
+          class="group history-card"
+          flex
+          cursor-pointer
+        >
+          <!-- time slot -->
+          <div
+            mr-8
+            px-4
+            b-l="~ 2px dashed $bew-fill-2"
+            group-hover:b-l="$bew-theme-color-40"
+            shrink-0
+            relative
+            duration-300
+            flex="important-xl:~ items-center justify-center"
+            hidden
+          >
+            <!-- hidden lg:flex -->
+            <!-- Dot -->
+            <i
+              pos="absolute left--1px"
+              w-2
+              h-2
+              rounded-6
+              bg="$bew-fill-3"
+              group-hover:bg="$bew-theme-color"
+              transform="~ translate-x--1/2"
+              duration-300
+            />
+            <div
+              text="sm $bew-text-3"
+              group-hover:text="$bew-theme-color"
+              bg="$bew-fill-1"
+              group-hover:bg="$bew-theme-color-20"
+              p="x-3 y-1"
+              rounded="$bew-radius-half"
+              duration-300
             >
-              <!-- time slot -->
-              <div
-                mr-8 px-4
-                b-l="~ 2px dashed $bew-fill-2"
-                group-hover:b-l="$bew-theme-color-40"
-                shrink-0
-                relative
-                duration-300
-                flex="important-xl:~ items-center justify-center"
-                hidden
+              {{ formatUnixDateTime(historyItem.view_at) }}
+            </div>
+          </div>
+
+          <section
+            rounded="$bew-radius"
+            flex="~ gap-6 col md:col lg:row items-start"
+            relative
+            group-hover:bg="$bew-fill-2"
+            duration-300
+            w-full
+            p-2
+            m-1
+            content-visibility-auto
+          >
+            <!-- Cover -->
+            <div
+              pos="relative"
+              bg="$bew-skeleton"
+              w="full md:full lg:250px"
+              flex="shrink-0"
+              rounded="$bew-radius"
+              overflow-hidden
+              aspect-video
+            >
+              <img
+                w="full"
+                aspect-video
+                :src="`${getHistoryItemCover(historyItem)}@480w_270h_1c`"
+                :alt="historyItem.title"
+                object-cover
+              />
+
+              <span
+                v-if="historyItem.history.business !== HistoryBusiness.ARCHIVE"
+                pos="absolute right-0 top-0"
+                bg="$bew-theme-color"
+                text="xs white"
+                p="x-2 y-1"
+                m-1
+                rounded="$bew-radius-half"
               >
-                <!-- hidden lg:flex -->
-                <!-- Dot -->
-                <i
-                  pos="absolute left--1px"
-                  w-2
-                  h-2
-                  rounded-6
-                  bg="$bew-fill-3"
-                  group-hover:bg="$bew-theme-color"
-                  transform="~ translate-x--1/2"
-                  duration-300
+                <template v-if="historyItem.history.business === HistoryBusiness.LIVE">
+                  {{ t('history.livestreaming') }}
+                </template>
+                <template v-else-if="historyItem.history.business === HistoryBusiness.PGC">
+                  {{ t('history.pgc') }}
+                </template>
+              </span>
+
+              <div
+                v-if="
+                  historyItem.history.business === HistoryBusiness.ARCHIVE ||
+                  historyItem.history.business === HistoryBusiness.PGC
+                "
+                pos="absolute bottom-0 right-0"
+                bg="black opacity-60"
+                m="2"
+                p="x-2 y-1"
+                text="white xs"
+                rounded="$bew-radius-half"
+              >
+                <!--  When progress = -1 means that the user watched the full video -->
+                {{
+                  `${
+                    historyItem.progress === -1
+                      ? calcCurrentTime(historyItem.duration)
+                      : calcCurrentTime(historyItem.progress)
+                  } /
+                          ${calcCurrentTime(historyItem.duration)}`
+                }}
+              </div>
+              <div w-full pos="absolute bottom-0" bg="white opacity-60">
+                <Progress
+                  v-if="
+                    historyItem.history.business === HistoryBusiness.ARCHIVE ||
+                    historyItem.history.business === HistoryBusiness.PGC
+                  "
+                  :percentage="(historyItem.progress / historyItem.duration) * 100"
                 />
-                <div
-                  text="sm $bew-text-3"
-                  group-hover:text="$bew-theme-color"
-                  bg="$bew-fill-1"
-                  group-hover:bg="$bew-theme-color-20"
-                  p="x-3 y-1"
-                  rounded="$bew-radius-half"
-                  duration-300
+              </div>
+            </div>
+
+            <!-- Description -->
+            <div flex justify-between w-full h-full>
+              <div flex="~ col">
+                <a
+                  :href="`${getHistoryUrl(historyItem)}`"
+                  target="_blank"
+                  :title="historyItem.show_title ? historyItem.show_title : historyItem.title"
                 >
-                  {{
-                    useDateFormat(historyItem.view_at * 1000, 'YYYY-MM-DD HH:mm:ss')
-                      .value
-                  }}
+                  <h3 class="keep-two-lines" overflow="hidden" text="lg overflow-ellipsis">
+                    {{ historyItem.show_title ? historyItem.show_title : historyItem.title }}
+                  </h3>
+                </a>
+                <a
+                  un-text="$bew-text-2 sm"
+                  m="t-4 b-2"
+                  flex="~ items-center"
+                  cursor-pointer
+                  w-fit
+                  rounded="$bew-radius"
+                  hover:color="$bew-theme-color"
+                  hover:bg="$bew-theme-color-10"
+                  duration-300
+                  pr-2
+                  :href="
+                    historyItem.author_mid
+                      ? `https://space.bilibili.com/${historyItem.author_mid}`
+                      : historyItem.uri
+                  "
+                  target="_blank"
+                >
+                  <img
+                    :src="
+                      removeHttpFromUrl(
+                        `${
+                          historyItem.author_face ? historyItem.author_face : historyItem.cover
+                        }@40w_40h_1c`,
+                      )
+                    "
+                    w-30px
+                    aspect-square
+                    object-cover
+                    alt=""
+                    rounded="1/2"
+                    mr-2
+                  />
+                  {{ historyItem.author_name ? historyItem.author_name : historyItem.title }}
+                  <span
+                    v-if="historyItem.live_status === 1"
+                    text="$bew-theme-color"
+                    flex
+                    items-center
+                    gap-1
+                    m="l-2"
+                    ><div i-tabler:live-photo />
+                    {{ t('history.live') }}
+                  </span>
+                </a>
+                <div display="xl:none" flex items-center text="$bew-text-3 sm" mt-auto>
+                  <span text-xl mr-2 lh-0>
+                    <i
+                      v-if="
+                        historyItem.history.dt === 1 ||
+                        historyItem.history.dt === 3 ||
+                        historyItem.history.dt === 5 ||
+                        historyItem.history.dt === 7
+                      "
+                      i-mingcute:cellphone-line
+                    />
+                    <i v-if="historyItem.history.dt === 2" i-mingcute:tv-1-line />
+                    <i
+                      v-if="historyItem.history.dt === 4 || historyItem.history.dt === 6"
+                      i-mingcute:pad-line
+                    />
+                    <i v-if="historyItem.history.dt === 33" i-mingcute:tv-2-line />
+                  </span>
+                  <span>
+                    {{ formatUnixDateTime(historyItem.view_at) }}
+                  </span>
                 </div>
               </div>
 
-              <section
-                rounded="$bew-radius"
-                flex="~ gap-6 col md:col lg:row items-start"
-                relative
-                group-hover:bg="$bew-fill-2"
-                duration-300 w-full
-                p-2 m-1
-                content-visibility-auto
+              <button
+                text="size-$bew-icon-size-lg $bew-text-3"
+                hover:color="$bew-theme-color"
+                opacity-0
+                group-hover:opacity-100
+                p-2
+                duration-300
+                :aria-label="t('common.operation.delete')"
+                @click.prevent.stop="deleteHistoryItem(historyItem)"
               >
-                <!-- Cover -->
-                <div
-                  pos="relative"
-                  bg="$bew-skeleton"
-                  w="full md:full lg:250px"
-                  flex="shrink-0"
-                  rounded="$bew-radius"
-                  overflow-hidden
-                  aspect-video
-                >
-                  <img
-                    w="full"
-                    aspect-video
-                    :src="`${getHistoryItemCover(historyItem)}@480w_270h_1c`"
-                    :alt="historyItem.title"
-                    object-cover
-                  >
-
-                  <span
-                    v-if="historyItem.history.business !== HistoryBusiness.ARCHIVE"
-                    pos="absolute right-0 top-0"
-                    bg="$bew-theme-color"
-                    text="xs white"
-                    p="x-2 y-1"
-                    m-1
-                    rounded="$bew-radius-half"
-                  >
-                    <template
-                      v-if="historyItem.history.business === HistoryBusiness.LIVE"
-                    >
-                      {{ t('history.livestreaming') }}
-                    </template>
-                    <template
-                      v-else-if="historyItem.history.business === HistoryBusiness.PGC"
-                    >
-                      {{ t('history.pgc') }}
-                    </template>
-                  </span>
-
-                  <div
-                    v-if="
-                      historyItem.history.business === HistoryBusiness.ARCHIVE
-                        || historyItem.history.business === HistoryBusiness.PGC
-                    "
-                    pos="absolute bottom-0 right-0"
-                    bg="black opacity-60"
-                    m="2"
-                    p="x-2 y-1"
-                    text="white xs"
-                    rounded="$bew-radius-half"
-                  >
-                    <!--  When progress = -1 means that the user watched the full video -->
-                    {{
-                      `${
-                        historyItem.progress === -1
-                          ? calcCurrentTime(historyItem.duration)
-                          : calcCurrentTime(historyItem.progress)
-                      } /
-                          ${calcCurrentTime(historyItem.duration)}`
-                    }}
-                  </div>
-                  <div w-full pos="absolute bottom-0" bg="white opacity-60">
-                    <Progress
-                      v-if="
-                        historyItem.history.business === HistoryBusiness.ARCHIVE
-                          || historyItem.history.business === HistoryBusiness.PGC
-                      "
-                      :percentage="
-                        (historyItem.progress / historyItem.duration) * 100
-                      "
-                    />
-                  </div>
-                </div>
-
-                <!-- Description -->
-                <div flex justify-between w-full h-full>
-                  <div flex="~ col">
-                    <a
-                      :href="`${getHistoryUrl(historyItem)}`" target="_blank"
-                      :title="historyItem.show_title ? historyItem.show_title : historyItem.title"
-                    >
-                      <h3
-                        class="keep-two-lines"
-                        overflow="hidden"
-                        text="lg overflow-ellipsis"
-                      >
-                        {{ historyItem.show_title ? historyItem.show_title : historyItem.title }}
-                      </h3>
-                    </a>
-                    <a
-                      un-text="$bew-text-2 sm"
-                      m="t-4 b-2"
-                      flex="~ items-center"
-                      cursor-pointer
-                      w-fit
-                      rounded="$bew-radius"
-                      hover:color="$bew-theme-color"
-                      hover:bg="$bew-theme-color-10"
-                      duration-300
-                      pr-2
-                      :href="historyItem.author_mid ? `https://space.bilibili.com/${historyItem.author_mid}` : historyItem.uri" target="_blank"
-                    >
-                      <img
-                        :src="
-                          removeHttpFromUrl(`${historyItem.author_face
-                            ? historyItem.author_face
-                            : historyItem.cover}@40w_40h_1c`)
-                        "
-                        w-30px
-                        aspect-square
-                        object-cover
-                        alt=""
-                        rounded="1/2"
-                        mr-2
-                      >
-                      {{
-                        historyItem.author_name
-                          ? historyItem.author_name
-                          : historyItem.title
-                      }}
-                      <span
-                        v-if="historyItem.live_status === 1"
-                        text="$bew-theme-color"
-                        flex
-                        items-center
-                        gap-1
-                        m="l-2"
-                      ><div i-tabler:live-photo />
-                        {{ t('history.live') }}
-                      </span>
-                    </a>
-                    <div
-                      display="xl:none"
-                      flex items-center
-                      text="$bew-text-3 sm"
-                      mt-auto
-                    >
-                      <span text-xl mr-2 lh-0>
-                        <i
-                          v-if="historyItem.history.dt === 1 || historyItem.history.dt === 3 || historyItem.history.dt === 5 || historyItem.history.dt === 7"
-                          i-mingcute:cellphone-line
-                        />
-                        <i v-if="historyItem.history.dt === 2" i-mingcute:tv-1-line />
-                        <i
-                          v-if="historyItem.history.dt === 4 || historyItem.history.dt === 6" i-mingcute:pad-line
-                        />
-                        <i v-if="historyItem.history.dt === 33" i-mingcute:tv-2-line />
-                      </span>
-                      <span>
-                        {{
-                          useDateFormat(historyItem.view_at * 1000, 'YYYY-MM-DD HH:mm:ss')
-                            .value
-                        }}
-                      </span>
-                    </div>
-                  </div>
-
-                  <button
-                    text="size-$bew-icon-size-lg $bew-text-3"
-                    hover:color="$bew-theme-color"
-                    opacity-0 group-hover:opacity-100
-                    p-2
-                    duration-300
-                    :aria-label="t('common.operation.delete')"
-                    @click.prevent.stop="deleteHistoryItem(historyItem)"
-                  >
-                    <div i-tabler:trash />
-                  </button>
-                </div>
-              </section>
-            </ALink>
-          </TransitionGroup>
-        </div>
+                <div i-tabler:trash />
+              </button>
+            </div>
+          </section>
+        </ALink>
       </div>
 
       <!-- no more content -->
       <Empty v-if="noMoreContent" class="py-4" :description="$t('common.no_more_content')" />
 
       <!-- loading -->
-      <Transition name="fade">
-        <loading
-          v-if="isLoading && historyList.length !== 0 && !noMoreContent"
-          m="-t-4"
-        />
-      </Transition>
+      <loading v-if="isLoading && historyList.length !== 0 && !noMoreContent" m="-t-4" />
     </main>
 
     <aside relative w="full md:40% lg:30% xl:25%" order="1 md:2 lg:2">
       <div
         class="history-sidebar-panel bew-popover-surface bew-popover-surface--wallpaper"
-        pos="sticky top-120px" flex="~ col gap-4" justify-start my-10 w-full
+        pos="sticky top-120px"
+        flex="~ col gap-4"
+        justify-start
+        my-10
+        w-full
       >
         <input
           v-model.lazy.trim="keyword"
@@ -598,12 +717,10 @@ function jumpToLoginPage() {
           outline-none
           w-full
           @keyup.enter="handleSearch"
-        >
+        />
         <Button
           block
-          style="
-            --b-button-shadow: var(--bew-shadow-1);
-          "
+          style="--b-button-shadow: var(--bew-shadow-1)"
           @click="handleClearAllWatchHistory"
         >
           <template #left>
@@ -614,9 +731,7 @@ function jumpToLoginPage() {
         <Button
           v-if="!historyStatus"
           block
-          style="
-            --b-button-shadow: var(--bew-shadow-1);
-          "
+          style="--b-button-shadow: var(--bew-shadow-1)"
           @click="handlePauseWatchHistory"
         >
           <template #left>
@@ -627,9 +742,7 @@ function jumpToLoginPage() {
         <Button
           v-else
           block
-          style="
-            --b-button-shadow: var(--bew-shadow-1);
-          "
+          style="--b-button-shadow: var(--bew-shadow-1)"
           @click="handleTurnOnWatchHistory"
         >
           <template #left>
@@ -666,7 +779,7 @@ function jumpToLoginPage() {
     line-height: var(--bew-line-height-control);
 
     &::before {
-      content: "";
+      content: '';
       position: absolute;
       top: var(--bew-space-3);
       left: -1px;

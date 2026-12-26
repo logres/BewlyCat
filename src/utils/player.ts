@@ -1,8 +1,17 @@
 // 更完善的播放器元素选择器
-import { MOMENTS_VIDEO_DIALOG_IFRAME_NAME } from '~/constants/globalEvents'
+import { VIDEO_DIALOG_IFRAME_NAME } from '~/constants/globalEvents'
 import { settings } from '~/logic'
-import type { AutoPlayMode, DefaultVideoPlayerMode, VideoPlayerModeContext, VideoPlayerModeOverride } from '~/logic/storage'
+import type {
+  AutoPlayMode,
+  DefaultVideoPlayerMode,
+  VideoPlayerModeContext,
+  VideoPlayerModeOverride,
+} from '~/logic/storage'
+import { getBilibiliPathname } from '~/utils/bilibiliLocale'
 import { i18n } from '~/utils/i18n'
+import { isImmersiveFeedFrame } from '~/utils/immersiveFeed'
+import { normalizePlaybackRate, normalizePlaybackRateStep } from '~/utils/playbackRate'
+import { getCachedCurrentVideoPageInfo, getCurrentVideoPageNumber } from '~/utils/videoPageInfo'
 
 function t(key: string, params: Record<string, unknown> = {}) {
   return String(i18n.global.t(key, params))
@@ -10,53 +19,56 @@ function t(key: string, params: Record<string, unknown> = {}) {
 
 const _videoClassTag = {
   danmuBtn:
-      '.bilibili-player-video-danmaku-switch > input[type=checkbox],.bpx-player-dm-switch input[type=checkbox]',
-  playBtn:
-      '.bpx-player-ctrl-play,.bilibili-player-video-btn-start,.squirtle-video-start',
-  nextBtn:
-      '.bpx-player-ctrl-next,.bilibili-player-video-btn-next,.squirtle-video-next',
-  muteBtn:
-      '.bpx-player-ctrl-volume,.bilibili-player-video-btn-volume,.squirtle-volume-icon',
-  state:
-      '.bilibili-player-video-state,.bpx-player-state-wrap,.bpx-player-video-state',
-  title:
-      '.video-title,.bilibili-player-video-top-title,#player-title,.season-info .title',
+    '.bilibili-player-video-danmaku-switch > input[type=checkbox],.bpx-player-dm-switch input[type=checkbox]',
+  playBtn: '.bpx-player-ctrl-play,.bilibili-player-video-btn-start,.squirtle-video-start',
+  nextBtn: '.bpx-player-ctrl-next,.bilibili-player-video-btn-next,.squirtle-video-next',
+  muteBtn: '.bpx-player-ctrl-volume,.bilibili-player-video-btn-volume,.squirtle-volume-icon',
+  state: '.bilibili-player-video-state,.bpx-player-state-wrap,.bpx-player-video-state',
+  title: '.video-title,.bilibili-player-video-top-title,#player-title,.season-info .title',
   subtitle:
-      '.video-pod__item.active>.title,.simple-base-item.active .title-txt,.multip-list-item.multip-list-item-active',
+    '.video-pod__item.active>.title,.simple-base-item.active .title-txt,.multip-list-item.multip-list-item-active',
   widescreen:
-      '.bpx-player-ctrl-wide,.bilibili-player-video-btn-widescreen,.squirtle-video-widescreen',
+    '.bpx-player-ctrl-wide,.bilibili-player-video-btn-widescreen,.squirtle-video-widescreen',
   pagefullscreen:
-      '.bpx-player-ctrl-web,.bilibili-player-video-web-fullscreen,.squirtle-video-pagefullscreen',
+    '.bpx-player-ctrl-web,.bilibili-player-video-web-fullscreen,.squirtle-video-pagefullscreen',
   fullscreen:
-      '.bpx-player-ctrl-full,.bilibili-player-video-btn-fullscreen,.squirtle-video-fullscreen',
+    '.bpx-player-ctrl-full,.bilibili-player-video-btn-fullscreen,.squirtle-video-fullscreen',
   videoArea: '.bilibili-player-video-wrap,.bpx-player-video-area',
-  video: '#bilibiliPlayer video,#bilibili-player video,.bilibili-player video,.player-container video,#bilibiliPlayer bwp-video,#bilibili-player bwp-video,.bilibili-player bwp-video,.player-container bwp-video,#bofqi video,[aria-label="哔哩哔哩播放器"] video',
-  player: '#bilibili-player,.bpx-player-container',
+  video:
+    '#bilibiliPlayer video,#bilibili-player video,#edu-player video,.bilibili-player video,.player-container video,#bilibiliPlayer bwp-video,#bilibili-player bwp-video,#edu-player bwp-video,.bilibili-player bwp-video,.player-container bwp-video,#bofqi video,[aria-label="哔哩哔哩播放器"] video',
+  player: '#bilibili-player,#edu-player,.bpx-player-container',
   autoPlaySwitchOn: '.auto-play .switch-btn.on',
   autoPlaySwitchOff: '.auto-play .switch-btn:not(.on)',
   upName: '.up-name,.up-info-name,.upinfo-btn-panel .name,.video-info-detail-list .name',
-  upLink: 'a[href*="space.bilibili.com"],.up-name[href*="space.bilibili.com"],.upinfo-btn-panel .name[href*="space.bilibili.com"]',
+  upLink:
+    'a[href*="space.bilibili.com"],.up-name[href*="space.bilibili.com"],.upinfo-btn-panel .name[href*="space.bilibili.com"]',
 }
 
 const monitoredDanmakuSwitches = new WeakSet<HTMLInputElement>()
 const monitoredCaptionControls = new WeakSet<HTMLElement>()
 const monitoredPlaybackRateVideos = new WeakSet<HTMLVideoElement>()
+const PLAYBACK_RATE_MENU_ITEM_SELECTOR =
+  '.bpx-player-ctrl-playbackrate-menu-item, .bilibili-player-video-btn-speed-menu-list, .squirtle-speed-select-list-item'
 const VIDEO_RETRY_MAX_ATTEMPTS = 30
+const PLAYBACK_RATE_STABLE_DELAY_MS = 1500
 let applyRateRetryCount = 0
 let applyRateRetryTimer: number | undefined
 let rateMonitorRetryCount = 0
 let rateMonitorRetryTimer: number | undefined
+let manualPlaybackRateNavigationKey: string | null = null
+let playbackRateManualClickMonitored = false
+let stableNonOnePlaybackRate: { navigationKey: string; rate: number } | null = null
+let pendingStablePlaybackRateTimer: number | undefined
+let playbackRateToggleMonitorInstalled = false
 let autoExitRetryCount = 0
 let autoExitRetryTimer: number | undefined
 
 function monitorDanmakuState(danmakuSwitch: HTMLInputElement) {
-  if (monitoredDanmakuSwitches.has(danmakuSwitch))
-    return
+  if (monitoredDanmakuSwitches.has(danmakuSwitch)) return
 
   monitoredDanmakuSwitches.add(danmakuSwitch)
   danmakuSwitch.addEventListener('change', () => {
-    if (settings.value.defaultDanmakuState === 'remember')
-      saveDanmakuState(danmakuSwitch.checked)
+    if (settings.value.defaultDanmakuState === 'remember') saveDanmakuState(danmakuSwitch.checked)
   })
 }
 
@@ -64,16 +76,14 @@ function monitorCaptionState(closeSwitch: HTMLElement, languageItem: HTMLElement
   if (!monitoredCaptionControls.has(closeSwitch)) {
     monitoredCaptionControls.add(closeSwitch)
     closeSwitch.addEventListener('click', () => {
-      if (settings.value.defaultCaptionState === 'remember')
-        saveCaptionState(false)
+      if (settings.value.defaultCaptionState === 'remember') saveCaptionState(false)
     })
   }
 
   if (!monitoredCaptionControls.has(languageItem)) {
     monitoredCaptionControls.add(languageItem)
     languageItem.addEventListener('click', () => {
-      if (settings.value.defaultCaptionState === 'remember')
-        saveCaptionState(true)
+      if (settings.value.defaultCaptionState === 'remember') saveCaptionState(true)
     })
   }
 }
@@ -84,8 +94,7 @@ export class RetryTask {
   private timer: ReturnType<typeof setTimeout> | undefined
   private finished = false
   private stop = () => {
-    if (this.finished)
-      return
+    if (this.finished) return
     this.finished = true
     clearTimeout(this.timer)
     this.options.signal?.removeEventListener('abort', this.stop)
@@ -96,14 +105,13 @@ export class RetryTask {
     private max: number,
     private timeout: number,
     private fn: () => boolean,
-    private options: { signal?: AbortSignal, onFinished?: () => void } = {},
+    private options: { signal?: AbortSignal; onFinished?: () => void } = {},
   ) {
     options.signal?.addEventListener('abort', this.stop, { once: true })
   }
 
   start() {
-    if (this.finished)
-      return
+    if (this.finished) return
     if (this.options.signal?.aborted) {
       this.stop()
       return
@@ -118,13 +126,11 @@ export class RetryTask {
         this.stop()
         return
       }
-    }
-    catch (error) {
+    } catch (error) {
       this.stop()
       throw error
     }
-    if (!this.finished)
-      this.timer = setTimeout(() => this.start(), this.timeout)
+    if (!this.finished) this.timer = setTimeout(() => this.start(), this.timeout)
   }
 }
 
@@ -137,21 +143,44 @@ let timeInterval: number | null = null
 let clockInterval: number | null = null
 
 // 获取视频元素
-export function getVideoElement(): HTMLVideoElement | null {
-  return document.querySelector(_videoClassTag.video)
+export function getVideoElement(doc: Document = document): HTMLVideoElement | null {
+  return doc.querySelector(_videoClassTag.video)
+}
+
+const NATIVE_FULLSCREEN_OR_WEB_FULLSCREEN_SELECTOR = [
+  '[data-screen="web"]',
+  '[data-screen="full"]',
+  '.bpx-player-ctrl-web.bpx-state-entered',
+  '.bilibili-player-video-web-fullscreen.bpx-state-entered',
+  '.squirtle-video-pagefullscreen.bpx-state-entered',
+  '.squirtle-video-fullscreen.bpx-state-entered',
+].join(', ')
+
+export function isNativeFullscreenOrWebFullscreenActive(doc: Document = document): boolean {
+  const compatDoc = doc as Document & { webkitFullscreenElement?: Element | null }
+  if (compatDoc.fullscreenElement || compatDoc.webkitFullscreenElement) return true
+  return Boolean(doc.querySelector(NATIVE_FULLSCREEN_OR_WEB_FULLSCREEN_SELECTOR))
 }
 
 export function isPlayerDisplayModeReady(mode: DefaultVideoPlayerMode): boolean {
   if (mode === 'bewlyWidescreen') {
-    return !!(document.querySelector(_videoClassTag.player) || document.querySelector('#playerWrap') || getVideoElement())
+    return !!(
+      document.querySelector(_videoClassTag.player) ||
+      document.querySelector('#playerWrap') ||
+      getVideoElement()
+    )
   }
 
   if (mode === 'widescreen') {
-    return !!document.querySelector('[data-screen=\'wide\'], .bpx-player-ctrl-wide, .bilibili-player-video-btn-widescreen, .squirtle-video-widescreen')
+    return !!document.querySelector(
+      "[data-screen='wide'], .bpx-player-ctrl-wide, .bilibili-player-video-btn-widescreen, .squirtle-video-widescreen",
+    )
   }
 
   if (mode === 'webFullscreen') {
-    return !!document.querySelector('[data-screen=\'web\'], .bpx-player-ctrl-web, .bilibili-player-video-web-fullscreen, .squirtle-video-pagefullscreen')
+    return !!document.querySelector(
+      "[data-screen='web'], .bpx-player-ctrl-web, .bilibili-player-video-web-fullscreen, .squirtle-video-pagefullscreen",
+    )
   }
 
   return !!(document.querySelector(_videoClassTag.player) || getVideoElement())
@@ -159,12 +188,13 @@ export function isPlayerDisplayModeReady(mode: DefaultVideoPlayerMode): boolean 
 
 // 判断是否为视频页面
 export function isVideoPage() {
-  return location.pathname.startsWith('/video/')
+  return getBilibiliPathname().startsWith('/video/')
 }
 
 // 判断是否为稍后再看播放页
 export function isWatchLaterVideo(): boolean {
-  return location.pathname === '/list/watchlater' || location.pathname === '/list/watchlater/'
+  const pathname = getBilibiliPathname()
+  return pathname === '/list/watchlater' || pathname === '/list/watchlater/'
 }
 
 // 格式化时间
@@ -178,7 +208,8 @@ export function formatTime(seconds: number): string {
 export function showState(text: string) {
   if (!stateElement) {
     stateElement = document.createElement('div')
-    stateElement.style.cssText = 'display: none; position: absolute; z-index: 99; top: 50%; left: 50%; transform: translate(-50%, -50%); padding: 8px 12px; background-color: rgba(8, 8, 8, 0.75); color: white; font-size: 22px; border-radius: 4px;'
+    stateElement.style.cssText =
+      'display: none; position: absolute; z-index: 99; top: 50%; left: 50%; transform: translate(-50%, -50%); padding: 8px 12px; background-color: rgba(8, 8, 8, 0.75); color: white; font-size: 22px; border-radius: 4px;'
   }
 
   const stateContainer = document.querySelector(_videoClassTag.state)
@@ -218,116 +249,193 @@ export function fullscreen() {
 export interface PlayerModeApplication {
   shouldApply: () => boolean
   onApplied: () => void
+  onFallback?: () => void
   signal?: AbortSignal
   onSettled?: () => void
 }
 
 function schedulePlayerModeEffect(effect: () => void, delay: number, signal?: AbortSignal) {
-  if (signal?.aborted)
-    return
+  if (signal?.aborted) return
   let timer: ReturnType<typeof setTimeout>
   const cancel = () => clearTimeout(timer)
   timer = setTimeout(() => {
     signal?.removeEventListener('abort', cancel)
-    if (!signal?.aborted)
-      effect()
+    if (!signal?.aborted) effect()
   }, delay)
   signal?.addEventListener('abort', cancel, { once: true })
 }
 
+function isEditableFocusElement(element: Element | null): boolean {
+  if (!(element instanceof HTMLElement)) return false
+  return (
+    element instanceof HTMLInputElement ||
+    element instanceof HTMLTextAreaElement ||
+    element instanceof HTMLSelectElement ||
+    element.isContentEditable
+  )
+}
+
+// 自动触发网页全屏后清理按钮残留焦点，并在安全时将焦点归位到播放器容器，
+// 避免程序化 click 后未发生鼠标点击时空格/方向键长按进入异常快捷键状态。
+function settleWebFullscreenFocus(signal?: AbortSignal) {
+  if (signal?.aborted) return
+  requestAnimationFrame(() => {
+    if (signal?.aborted) return
+    const active = document.activeElement
+    if (isEditableFocusElement(active)) return
+
+    if (active instanceof HTMLElement && active.matches(_videoClassTag.pagefullscreen)) {
+      active.blur()
+    }
+
+    const focusCandidates = [
+      document.querySelector<HTMLElement>('.bpx-player-video-area'),
+      document.querySelector<HTMLElement>('.bpx-player-container'),
+      document.querySelector<HTMLElement>('.bilibili-player-video-wrap'),
+    ]
+    const focusTarget = focusCandidates.find((candidate) => candidate && candidate.tabIndex >= 0)
+    if (focusTarget && document.activeElement !== focusTarget) {
+      focusTarget.focus({ preventScroll: true })
+    }
+  })
+}
+
 export function webFullscreen(application?: PlayerModeApplication) {
-  new RetryTask(20, 500, () => {
-    if (application && !application.shouldApply())
-      return true
+  new RetryTask(
+    20,
+    500,
+    () => {
+      if (application && !application.shouldApply()) return true
 
-    // 检查是否已经处于网页全屏状态
-    if (document.querySelector('[data-screen=\'web\']')) {
-      application?.onApplied()
-      // 即使已经是网页全屏状态，也应用倍速记忆
-      schedulePlayerModeEffect(applyPlayerEnhancements, 1000, application?.signal)
-      return true
-    }
+      // 检查是否已经处于网页全屏状态
+      if (document.querySelector("[data-screen='web']")) {
+        application?.onApplied()
+        // 即使已经是网页全屏状态，也应用倍速记忆
+        schedulePlayerModeEffect(applyPlayerEnhancements, 1000, application?.signal)
+        return true
+      }
 
-    const result = webFullscreenClick()
-    if (result) {
-      application?.onApplied()
-      // 在成功进入网页全屏后应用倍速记忆
-      schedulePlayerModeEffect(applyPlayerEnhancements, 1000, application?.signal)
-    }
-    return result
-  }, { signal: application?.signal, onFinished: application?.onSettled }).start()
+      const result = webFullscreenClick()
+      if (result) {
+        application?.onApplied()
+        settleWebFullscreenFocus(application?.signal)
+        // 在成功进入网页全屏后应用倍速记忆
+        schedulePlayerModeEffect(applyPlayerEnhancements, 1000, application?.signal)
+      }
+      return result
+    },
+    { signal: application?.signal, onFinished: application?.onSettled },
+  ).start()
+}
+
+// 评论深链（如通知里的「回复我的」）由 B 站滚动定位到目标评论，不能再拉回播放器
+function isCommentDeepLink() {
+  if (/#reply\d+/i.test(location.hash)) return true
+  const params = new URLSearchParams(location.search)
+  return params.has('comment_root_id') || params.has('comment_secondary_id')
+}
+
+function canAutoScrollPlayer() {
+  return (
+    settings.value.enablePlayerEnhancements &&
+    settings.value.videoPlayerScroll &&
+    !isCommentDeepLink()
+  )
+}
+
+function isPlayerOverlay(player: Element) {
+  const overlay =
+    '[data-screen="web"], [data-screen="full"], [data-screen="mini"], .web-fullscreen, .bpx-state-mini, .mini-player, .mini-player-window'
+  if (
+    player.closest(overlay) ||
+    player.querySelector(
+      `${overlay}, .bpx-player-ctrl-web.bpx-state-entered, .bilibili-player-video-web-fullscreen.bpx-state-entered, .squirtle-video-pagefullscreen.bpx-state-entered, .squirtle-video-fullscreen.bpx-state-entered`,
+    )
+  )
+    return true
+
+  // NanoPlayer 的小窗按钮也可能带 Mini 字样，只检查视频本身及其祖先。
+  if (!getBilibiliPathname().startsWith('/bangumi/play/')) return false
+  const video = player.querySelector('video, bwp-video')
+  return !!(video ?? player).closest(
+    '[class*="NanoPlayer_"][class*="mini" i], [class*="video_playerFullScreen"]',
+  )
 }
 
 // 将播放器滚动到设置的位置
 function scrollPlayerToOptimalPosition(delay = 1000, signal?: AbortSignal) {
-  // 如果设置了不滚动，直接返回
-  if (!settings.value.videoPlayerScroll)
-    return
+  if (!canAutoScrollPlayer()) return
 
   const scroll = () => {
-    const playerElement = document.querySelector(_videoClassTag.player)
-    if (!playerElement)
+    // 切集后的延迟任务执行时，用户可能已经切换模式或关闭了滚动。
+    if (
+      !canAutoScrollPlayer() ||
+      document.fullscreenElement ||
+      document.body.classList.contains('bewly-widescreen-active')
+    )
       return
 
+    const playerElement =
+      document.querySelector(_videoClassTag.player) ??
+      document.querySelector('#bilibiliPlayer, #bilibili-player-wrap')
+    if (!playerElement || isPlayerOverlay(playerElement)) return
+    const playerRect = playerElement.getBoundingClientRect()
+    if (!playerRect.height) return
+
     if (settings.value.videoPlayerScrollMode === 'playerCenter') {
-      const rect = playerElement.getBoundingClientRect()
       window.scrollBy({
-        top: rect.top + rect.height / 2 - window.innerHeight / 2,
+        top: playerRect.top + playerRect.height / 2 - window.innerHeight / 2,
         behavior: 'smooth',
       })
       return
     }
 
-    // 查找弹幕发送栏
-    const sendingBar = document.querySelector('.bpx-player-sending-bar')
-    if (sendingBar) {
-      // 将弹幕发送栏底部滚动到窗口底部
-      const rect = sendingBar.getBoundingClientRect()
-      const bottomOffset = window.innerHeight - rect.bottom
-      if (bottomOffset < 0) {
-        window.scrollBy({
-          top: -bottomOffset,
-          behavior: 'smooth',
-        })
-      }
-    }
-    else {
-      // 如果找不到弹幕发送栏，则直接居中显示播放器
+    // 隐藏发送栏后沿用「保持可见」的滚动方式，只滚动画面底部超出视口的部分。
+    const target = settings.value.hideDanmakuBar
+      ? (playerElement.querySelector(_videoClassTag.videoArea) ?? playerElement)
+      : document.querySelector('.bpx-player-sending-bar')
+    const rect = target?.getBoundingClientRect()
+    if (!rect?.height) {
       playerElement.scrollIntoView({ block: 'center', behavior: 'smooth' })
+    } else if (rect.bottom > window.innerHeight) {
+      window.scrollBy({ top: rect.bottom - window.innerHeight, behavior: 'smooth' })
     }
   }
 
   if (delay > 0) {
     schedulePlayerModeEffect(scroll, delay, signal)
-  }
-  else {
+  } else {
     scroll()
   }
 }
 
 export function widescreen(application?: PlayerModeApplication) {
-  new RetryTask(20, 500, () => {
-    if (application && !application.shouldApply())
-      return true
+  new RetryTask(
+    20,
+    500,
+    () => {
+      if (application && !application.shouldApply()) return true
 
-    // 检查是否已经处于宽屏状态
-    if (document.querySelector('[data-screen=\'wide\']')) {
-      application?.onApplied()
-      // 即使已经是宽屏状态，也执行滚动和倍速记忆
-      scrollPlayerToOptimalPosition(1000, application?.signal)
-      schedulePlayerModeEffect(applyPlayerEnhancements, 1000, application?.signal)
-      return true
-    }
+      // 检查是否已经处于宽屏状态
+      if (document.querySelector("[data-screen='wide']")) {
+        application?.onApplied()
+        // 即使已经是宽屏状态，也执行滚动和倍速记忆
+        scrollPlayerToOptimalPosition(1000, application?.signal)
+        schedulePlayerModeEffect(applyPlayerEnhancements, 1000, application?.signal)
+        return true
+      }
 
-    const result = widescreenClick()
-    if (result) {
-      application?.onApplied()
-      scrollPlayerToOptimalPosition(1000, application?.signal)
-      // 在成功进入宽屏后应用倍速记忆
-      schedulePlayerModeEffect(applyPlayerEnhancements, 1000, application?.signal)
-    }
-    return result
-  }, { signal: application?.signal, onFinished: application?.onSettled }).start()
+      const result = widescreenClick()
+      if (result) {
+        application?.onApplied()
+        scrollPlayerToOptimalPosition(1000, application?.signal)
+        // 在成功进入宽屏后应用倍速记忆
+        schedulePlayerModeEffect(applyPlayerEnhancements, 1000, application?.signal)
+      }
+      return result
+    },
+    { signal: application?.signal, onFinished: application?.onSettled },
+  ).start()
 }
 
 export function widescreenClick() {
@@ -374,29 +482,25 @@ export function defaultMode(application?: PlayerModeApplication) {
 // 根据设置应用默认弹幕状态
 export function applyDefaultDanmakuState() {
   const preference = settings.value.defaultDanmakuState
-  if (!preference || preference === 'system')
-    return
+  if (!preference || preference === 'system') return
 
   const isRemember = preference === 'remember'
   const shouldEnable = isRemember ? settings.value.lastDanmakuState : preference === 'on'
 
   new RetryTask(20, 500, () => {
     const danmuSwitch = document.querySelector(_videoClassTag.danmuBtn) as HTMLInputElement | null
-    if (!danmuSwitch)
-      return false
+    if (!danmuSwitch) return false
 
     monitorDanmakuState(danmuSwitch)
 
-    if (danmuSwitch.checked === shouldEnable)
-      return true
+    if (danmuSwitch.checked === shouldEnable) return true
 
-    const clickableParent = danmuSwitch.closest('label')
-      || (danmuSwitch.parentElement instanceof HTMLElement ? danmuSwitch.parentElement : null)
+    const clickableParent =
+      danmuSwitch.closest('label') ||
+      (danmuSwitch.parentElement instanceof HTMLElement ? danmuSwitch.parentElement : null)
 
-    if (clickableParent)
-      clickableParent.click()
-    else
-      danmuSwitch.click()
+    if (clickableParent) clickableParent.click()
+    else danmuSwitch.click()
 
     if (danmuSwitch.checked !== shouldEnable) {
       danmuSwitch.checked = shouldEnable
@@ -410,27 +514,27 @@ export function applyDefaultDanmakuState() {
 // 根据设置应用默认字幕状态
 export function applyDefaultCaptionState() {
   const preference = settings.value.defaultCaptionState
-  if (!preference || preference === 'system')
-    return
+  if (!preference || preference === 'system') return
 
   const isRemember = preference === 'remember'
   const shouldEnable = isRemember ? settings.value.lastCaptionState : preference === 'on'
 
   new RetryTask(20, 500, () => {
-    const closeSwitch = document.querySelector<HTMLElement>('.bpx-player-ctrl-subtitle-close-switch')
-    const languageItem = document.querySelector<HTMLElement>('.bpx-player-ctrl-subtitle-language-item')
+    const closeSwitch = document.querySelector<HTMLElement>(
+      '.bpx-player-ctrl-subtitle-close-switch',
+    )
+    const languageItem = document.querySelector<HTMLElement>(
+      '.bpx-player-ctrl-subtitle-language-item',
+    )
 
     if (closeSwitch && languageItem) {
       monitorCaptionState(closeSwitch, languageItem)
 
       const isCurrentlyOn = !closeSwitch.classList.contains('bpx-state-active')
-      if (isCurrentlyOn === shouldEnable)
-        return true
+      if (isCurrentlyOn === shouldEnable) return true
 
-      if (shouldEnable)
-        languageItem.click()
-      else
-        closeSwitch.click()
+      if (shouldEnable) languageItem.click()
+      else closeSwitch.click()
 
       return true
     }
@@ -452,7 +556,11 @@ export function saveCaptionState(enabled: boolean) {
 // 检测是否为合集视频
 export function isCollectionVideo(): boolean {
   // 检测多P视频选集
-  if (document.querySelector('.video-pod__item, .video-pod__list .simple-base-item, .multi-page__item, .page-item')) {
+  if (
+    document.querySelector(
+      '.video-pod__item, .video-pod__list .simple-base-item, .multi-page__item, .page-item',
+    )
+  ) {
     return true
   }
 
@@ -488,13 +596,16 @@ function isPlaylistHandoffEnabled(): boolean {
   return autoHandoffRadio?.checked === true
 }
 
-async function hasHigherPriorityEndPlaybackBehavior(): Promise<boolean> {
-  if (isLoopEnabled() || isAutoPlayEnabled() || isPlaylistHandoffEnabled()) {
-    return true
-  }
+let randomPlayActiveGetter: () => boolean = () => false
 
-  const { isRandomPlayActive } = await import('~/utils/randomPlay')
-  return isRandomPlayActive()
+export function registerRandomPlayStateGetter(getter: () => boolean): void {
+  randomPlayActiveGetter = getter
+}
+
+function hasHigherPriorityEndPlaybackBehavior(): boolean {
+  return (
+    isLoopEnabled() || isAutoPlayEnabled() || isPlaylistHandoffEnabled() || randomPlayActiveGetter()
+  )
 }
 
 // 视频类型枚举
@@ -506,52 +617,51 @@ export enum VideoType {
   PLAYLIST = 'playlist', // 收藏列表
 }
 
+// 新版合集中当前条目为多 P 稿件：标题行或分 P 子项带 active。
+const MULTIPART_ITEM_IN_COLLECTION_SELECTOR =
+  '.video-pod__list.section .video-pod__item .multi-p .active'
+
 // 检测当前视频类型
 export function detectVideoType(): VideoType {
-  if (isWatchLaterVideo())
-    return VideoType.WATCH_LATER
+  if (isWatchLaterVideo()) return VideoType.WATCH_LATER
 
   // 检测是否为收藏列表
+  const pathname = getBilibiliPathname()
   if (
-    location.pathname.startsWith('/list/')
-    || location.pathname === '/medialist/play'
-    || location.pathname.startsWith('/medialist/play/')
+    pathname.startsWith('/list/') ||
+    pathname === '/medialist/play' ||
+    pathname.startsWith('/medialist/play/')
   ) {
     return VideoType.PLAYLIST
   }
 
-  // 优先根据当前稿件的分 P 数判断。合集可以包含多 P 稿件，
-  // 如果先根据右侧合集列表判断，这类稿件会错用合集的播放设置。
-  const app = document.querySelector('#app') as (Element & {
-    __vue__?: {
-      isSection?: boolean
-      videoData?: { videos?: number, pages?: unknown[] }
-    }
-  }) | null
-  const videoData = app?.__vue__?.videoData
-  const videosCount = videoData?.pages?.length || videoData?.videos
-  if (videosCount && videosCount > 1)
-    return VideoType.MULTIPART
-
-  // 内容脚本未必能读取页面的 Vue 实例，仍需 DOM 兜底。
-  // video-pod__item 可以包着 simple-base-item，两者都是合集的同一条目，
-  // 不能用它们同时存在来证明当前稿件有多个分 P。
-  // 只接受分 P 专属列表或选集容器内的视图切换；已知单 P 时不再推测。
-  if (videosCount !== 1 && document.querySelector([
-    '.multi-page .cur-list li',
-    '.multi-page-v1 .cur-list li',
-    '.multi-page .multi-page__item',
-    '.multi-page .page-item',
-    '.video-pod .multip-list-item',
-    '.video-pod .view-mode',
-    '.multi-page .view-mode',
-    '.multi-page-v1 .view-mode',
-  ].join(', '))) {
-    return VideoType.MULTIPART
+  // 优先根据当前稿件的分 P 数判断。合集可以混排单 P 与多 P 稿件，
+  // 多 P 稿件按分 P 处理，单 P 稿件才按合集处理。
+  const pageInfo = getCachedCurrentVideoPageInfo()
+  if (pageInfo) {
+    if (pageInfo.pageCount > 1) return VideoType.MULTIPART
+    return pageInfo.inSeason ? VideoType.COLLECTION : VideoType.RECOMMEND
   }
 
-  if (app?.__vue__?.isSection)
-    return VideoType.COLLECTION
+  // 稿件信息未到或请求失败时按选集列表兜底。新版合集里的多 P 稿件
+  // 在当前条目下渲染 .multi-p 分 P 子列表；单 P 条目是 .single-p。
+  if (
+    document.querySelector(
+      [
+        '.multi-page .cur-list li',
+        '.multi-page-v1 .cur-list li',
+        '.multi-page .multi-page__item',
+        '.multi-page .page-item',
+        '.video-pod__list.multip .video-pod__item',
+        '.video-pod .view-mode',
+        '.multi-page .view-mode',
+        '.multi-page-v1 .view-mode',
+        MULTIPART_ITEM_IN_COLLECTION_SELECTOR,
+      ].join(', '),
+    )
+  ) {
+    return VideoType.MULTIPART
+  }
 
   // 如果以上都不是，检测是否为合集视频（通过DOM）
   if (isCollectionVideo()) {
@@ -562,12 +672,43 @@ export function detectVideoType(): VideoType {
   return VideoType.RECOMMEND
 }
 
-export function detectVideoPlayerModeContext(): VideoPlayerModeContext | null {
-  if (isWatchLaterVideo())
-    return 'watchLater'
+function isMultipartVideoInCollection(): boolean {
+  const pageInfo = getCachedCurrentVideoPageInfo()
+  if (pageInfo) return pageInfo.inSeason && pageInfo.pageCount > 1
+  return !!document.querySelector(MULTIPART_ITEM_IN_COLLECTION_SELECTOR)
+}
 
-  if (location.pathname.startsWith('/bangumi/play/'))
-    return 'bangumi'
+function isLastPageOfCurrentVideo(): boolean {
+  const pageInfo = getCachedCurrentVideoPageInfo()
+  if (pageInfo) return getCurrentVideoPageNumber() >= pageInfo.pageCount
+
+  const activePage = document.querySelector<HTMLElement>(
+    '.video-pod__list.section .video-pod__item .page-item.active',
+  )
+  const pages = activePage?.parentElement?.querySelectorAll(':scope > .page-item')
+  return !!activePage && !!pages && activePage === pages[pages.length - 1]
+}
+
+/**
+ * 播完行为依据的视频类型。合集内的多 P 稿件未到最后一 P 时按分 P 设置在稿件内切 P，
+ * 最后一 P 再按合集设置决定是否进入合集下一集。
+ */
+function detectEndBehaviorVideoType(videoType = detectVideoType()): VideoType {
+  if (videoType !== VideoType.MULTIPART || !isMultipartVideoInCollection()) return videoType
+  return isLastPageOfCurrentVideo() ? VideoType.COLLECTION : VideoType.MULTIPART
+}
+
+/** 自定义播放操作的选集列表类型。合集内多 P 稿件的选集列表是合集条目，而不是分 P。 */
+export function detectCustomPlayListVideoType(videoType = detectVideoType()): VideoType {
+  return videoType === VideoType.MULTIPART && isMultipartVideoInCollection()
+    ? VideoType.COLLECTION
+    : videoType
+}
+
+export function detectVideoPlayerModeContext(): VideoPlayerModeContext | null {
+  if (isWatchLaterVideo()) return 'watchLater'
+
+  if (getBilibiliPathname().startsWith('/bangumi/play/')) return 'bangumi'
 
   switch (detectVideoType()) {
     case VideoType.MULTIPART:
@@ -582,35 +723,36 @@ export function detectVideoPlayerModeContext(): VideoPlayerModeContext | null {
 }
 
 function isVideoPlayerModeOverride(value: unknown): value is VideoPlayerModeOverride {
-  return value === 'inherit'
-    || value === 'default'
-    || value === 'webFullscreen'
-    || value === 'widescreen'
-    || value === 'bewlyWidescreen'
+  return (
+    value === 'inherit' ||
+    value === 'default' ||
+    value === 'webFullscreen' ||
+    value === 'widescreen' ||
+    value === 'bewlyWidescreen'
+  )
 }
 
-/** 动态视频弹窗的显示模式覆盖；未启用覆盖或选择继承时返回 null，交由视频所属场景决定。 */
-export function resolveMomentsDialogPlayerModeOverride(): DefaultVideoPlayerMode | null {
-  if (!settings.value.enableVideoPlayerModeOverrides)
-    return null
+/** 视频弹窗（动态页、视频卡片）的显示模式覆盖；未启用覆盖或选择继承时返回 null，交由视频所属场景决定。 */
+export function resolveVideoDialogPlayerModeOverride(): DefaultVideoPlayerMode | null {
+  if (!settings.value.enableVideoPlayerModeOverrides) return null
 
   const override = settings.value.videoPlayerModeOverrides?.momentsDialog
   return isVideoPlayerModeOverride(override) && override !== 'inherit' ? override : null
 }
 
 export function resolveDefaultVideoPlayerMode(): DefaultVideoPlayerMode {
-  if (!settings.value.enableVideoPlayerModeOverrides)
-    return settings.value.defaultVideoPlayerMode
+  // 首页沉浸式模式的视频页固定使用 Bewly 宽屏，侧栏显示首页推荐流
+  if (isImmersiveFeedFrame()) return 'bewlyWidescreen'
 
-  if (window.name === MOMENTS_VIDEO_DIALOG_IFRAME_NAME) {
-    const dialogMode = resolveMomentsDialogPlayerModeOverride()
-    if (dialogMode)
-      return dialogMode
+  if (!settings.value.enableVideoPlayerModeOverrides) return settings.value.defaultVideoPlayerMode
+
+  if (window.name === VIDEO_DIALOG_IFRAME_NAME) {
+    const dialogMode = resolveVideoDialogPlayerModeOverride()
+    if (dialogMode) return dialogMode
   }
 
   const context = detectVideoPlayerModeContext()
-  if (!context)
-    return settings.value.defaultVideoPlayerMode
+  if (!context) return settings.value.defaultVideoPlayerMode
 
   const override = settings.value.videoPlayerModeOverrides?.[context]
   if (!isVideoPlayerModeOverride(override) || override === 'inherit')
@@ -620,7 +762,7 @@ export function resolveDefaultVideoPlayerMode(): DefaultVideoPlayerMode {
 }
 
 // 查找自动播放开关按钮（支持多种 DOM 结构）
-function findAutoPlaySwitchButton(): { button: HTMLElement, isOn: boolean } | null {
+function findAutoPlaySwitchButton(): { button: HTMLElement; isOn: boolean } | null {
   // 尝试多种可能的选择器
   const selectors = [
     // 新版 B站
@@ -678,32 +820,101 @@ export function setLoopState(enable: boolean) {
   }).start()
 }
 
-// 用户手动修改自动播放状态的标志
+// 用户手动修改自动播放状态的标志与上下文（同一分 P/合集/播放列表内切集时沿用）
 let userManuallyChangedAutoPlay = false
+let userManualAutoPlayEnabled: boolean | null = null
+let userManualAutoPlayContextKey: string | null = null
+let pendingManualAutoPlayContextCheck = false
 // 标记是否为程序自动修改
 let isProgrammaticChange = false
+
+function getAutoPlayManualContextKey(): string | null {
+  if (isWatchLaterVideo()) return 'watchLater'
+
+  const pathname = getBilibiliPathname()
+  if (
+    pathname.startsWith('/list/') ||
+    pathname === '/medialist/play' ||
+    pathname.startsWith('/medialist/play/')
+  ) {
+    return `playlist:${pathname}`
+  }
+
+  const pageInfo = getCachedCurrentVideoPageInfo()
+  if (pageInfo) {
+    if (pageInfo.inSeason && pageInfo.seasonId !== null) return `season:${pageInfo.seasonId}`
+    return `video:${pageInfo.videoId}`
+  }
+
+  if (pathname.startsWith('/video/')) {
+    const collectionTitle = document
+      .querySelector<HTMLElement>(
+        '.video-pod__header .title-txt, .video-sections-head .first-line-title, .base-video-sections-v1 .first-line-title',
+      )
+      ?.textContent?.trim()
+    if (collectionTitle && (isCollectionVideo() || isMultipartVideoInCollection()))
+      return `season-title:${collectionTitle}`
+
+    return `video:${pathname}`
+  }
+
+  return pathname || null
+}
+
+function clearAutoPlayUserManualOverride() {
+  userManuallyChangedAutoPlay = false
+  userManualAutoPlayEnabled = null
+  userManualAutoPlayContextKey = null
+  pendingManualAutoPlayContextCheck = false
+}
 
 // 监听用户手动修改自动播放状态
 export function startAutoPlayUserChangeMonitoring() {
   // 使用事件委托监听点击
-  document.addEventListener('click', (e) => {
-    // 如果是程序自动修改，忽略
-    if (isProgrammaticChange) {
-      return
-    }
+  document.addEventListener(
+    'click',
+    (e) => {
+      // 如果是程序自动修改，忽略
+      if (isProgrammaticChange) {
+        return
+      }
 
-    const target = e.target as HTMLElement
-    // 检查是否点击了自动播放开关
-    const switchBtn = target.closest('.auto-play .switch-btn, .continuous-btn .switch-btn')
-    if (switchBtn) {
-      userManuallyChangedAutoPlay = true
-    }
-  }, true)
+      const target = e.target as HTMLElement
+      // 检查是否点击了自动播放开关
+      const switchBtn = target.closest('.auto-play .switch-btn, .continuous-btn .switch-btn')
+      if (switchBtn) {
+        const expectedNextState = !switchBtn.classList.contains('on')
+        userManuallyChangedAutoPlay = true
+        userManualAutoPlayEnabled = expectedNextState
+        userManualAutoPlayContextKey = getAutoPlayManualContextKey()
+        pendingManualAutoPlayContextCheck = false
+
+        // 等待 B 站自身点击事件更新开关后，同步播放器内部 handoff 与单集循环状态，
+        // 使默认“播完暂停”时在页面手动开启连播能立即按顺序生效。
+        setTimeout(() => {
+          if (!userManuallyChangedAutoPlay) return
+
+          const actualState = findAutoPlaySwitchButton()?.isOn ?? expectedNextState
+          userManualAutoPlayEnabled = actualState
+          if (settings.value.useBilibiliDefaultAutoPlay) return
+
+          if (actualState) setLoopState(false)
+
+          const videoType = detectEndBehaviorVideoType()
+          if (usesPlaylistHandoff(videoType)) setPlaylistHandoffMode(actualState)
+        }, 50)
+      }
+    },
+    true,
+  )
 }
 
-// 重置用户手动修改标志(在页面导航时调用)
+// 在页面导航时标记需要重新校验手动覆盖上下文；同一分 P / 合集 / 播放列表切集保留手动开关，
+// 切到其他无关视频时在 applyAutoPlayByVideoType 中自动恢复默认设置。
 export function resetAutoPlayUserChangeFlag() {
-  userManuallyChangedAutoPlay = false
+  if (!userManuallyChangedAutoPlay) return
+
+  pendingManualAutoPlayContextCheck = true
 }
 
 // 设置自动播放状态
@@ -722,8 +933,7 @@ function setAutoPlayState(enable: boolean) {
       isProgrammaticChange = true
       try {
         button.click()
-      }
-      finally {
+      } finally {
         setTimeout(() => {
           isProgrammaticChange = false
         }, 0)
@@ -783,10 +993,12 @@ export function supportsCustomPlaybackForVideoType(videoType = detectVideoType()
 function usesPlaylistHandoff(videoType: VideoType): boolean {
   // 分 P 与合集也有播放器“更多播放设置 → 自动切集”。相比侧栏的旧
   // .auto-play 开关，这个原生 handoff 配置会随播放器切集稳定保留。
-  return videoType === VideoType.MULTIPART
-    || videoType === VideoType.COLLECTION
-    || videoType === VideoType.WATCH_LATER
-    || videoType === VideoType.PLAYLIST
+  return (
+    videoType === VideoType.MULTIPART ||
+    videoType === VideoType.COLLECTION ||
+    videoType === VideoType.WATCH_LATER ||
+    videoType === VideoType.PLAYLIST
+  )
 }
 
 interface NativeEndPlaybackSnapshot {
@@ -798,14 +1010,15 @@ interface NativeEndPlaybackSnapshot {
 
 let nativeEndPlaybackSnapshot: NativeEndPlaybackSnapshot | null = null
 let customEndPlaybackHandlerActive = false
+let customEndPlaybackManualOverride = false
 
-export function setCustomEndPlaybackHandlerActive(active: boolean): void {
+export function setCustomEndPlaybackHandlerActive(active: boolean, manualOverride = false): void {
   customEndPlaybackHandlerActive = active
+  customEndPlaybackManualOverride = active && manualOverride
 }
 
 function captureNativeEndPlaybackBehavior(videoType: VideoType): void {
-  if (nativeEndPlaybackSnapshot?.videoType === videoType)
-    return
+  if (nativeEndPlaybackSnapshot?.videoType === videoType) return
 
   const loopCheckbox = document.querySelector<HTMLInputElement>(
     '.bpx-player-ctrl-setting-loop input[type=checkbox]',
@@ -824,17 +1037,14 @@ function captureNativeEndPlaybackBehavior(videoType: VideoType): void {
 function restoreNativeEndPlaybackBehavior(): void {
   const snapshot = nativeEndPlaybackSnapshot
   nativeEndPlaybackSnapshot = null
-  if (!snapshot)
-    return
+  if (!snapshot) return
 
-  if (snapshot.loop !== null)
-    setLoopState(snapshot.loop)
+  if (snapshot.loop !== null) setLoopState(snapshot.loop)
 
   if (usesPlaylistHandoff(snapshot.videoType) && snapshot.playlistHandoff !== null)
     setPlaylistHandoffMode(snapshot.playlistHandoff)
 
-  if (snapshot.autoPlay !== null)
-    setAutoPlayState(snapshot.autoPlay)
+  if (snapshot.autoPlay !== null) setAutoPlayState(snapshot.autoPlay)
 }
 
 export function getAutoPlayModeForVideoType(videoType = detectVideoType()): AutoPlayMode {
@@ -855,12 +1065,23 @@ export function getAutoPlayModeForVideoType(videoType = detectVideoType()): Auto
 }
 
 /** 当前结束行为是否允许自定义播放接管切集。播完暂停/单集循环仍走默认播放模式。 */
-export function doesEndBehaviorAllowCustomAdvance(videoType = detectVideoType()): boolean {
-  if (settings.value.useBilibiliDefaultAutoPlay)
-    return true
+function doesEndBehaviorAllowCustomAdvance(videoType: VideoType): boolean {
+  if (settings.value.useBilibiliDefaultAutoPlay) return true
 
   const mode = getAutoPlayModeForVideoType(videoType)
   return mode === 'autoPlay' || mode === 'autoPlayWithRecommend' || mode === 'default'
+}
+
+/**
+ * 自定义播放是否接管当前视频的结束。合集内多 P 稿件未到最后一 P 时，
+ * 由分 P 设置在稿件内切 P；最后一 P 再按自定义顺序切到合集下一条目。
+ */
+export function canCustomPlayHandleCurrentEnd(allowManualOverride = false): boolean {
+  const videoType = detectVideoType()
+  const endBehaviorVideoType = detectEndBehaviorVideoType(videoType)
+  if (endBehaviorVideoType !== detectCustomPlayListVideoType(videoType)) return false
+  if (allowManualOverride) return true
+  return doesEndBehaviorAllowCustomAdvance(endBehaviorVideoType)
 }
 
 /** 播放器是否正在展示贴片广告。广告屏蔽插件跳过广告时不应被当成正片结束。 */
@@ -871,16 +1092,18 @@ export function isPlayerShowingAdvertisement(): boolean {
       return true
   }
 
-  return !!document.querySelector([
-    '.bpx-player-ads',
-    '.bilibili-player-ads',
-    '.bpx-player-ad-wrap',
-    '.bpx-player-adwrap',
-    '.bpx-player-pic-ad',
-    '.bpx-player-ads-wrap',
-    '.bpx-player-ads-skip',
-    '.bpx-player-btn-skip',
-  ].join(','))
+  return !!document.querySelector(
+    [
+      '.bpx-player-ads',
+      '.bilibili-player-ads',
+      '.bpx-player-ad-wrap',
+      '.bpx-player-adwrap',
+      '.bpx-player-pic-ad',
+      '.bpx-player-ads-wrap',
+      '.bpx-player-ads-skip',
+      '.bpx-player-btn-skip',
+    ].join(','),
+  )
 }
 
 const PLAYER_ENDING_PANEL_SELECTOR = [
@@ -889,41 +1112,54 @@ const PLAYER_ENDING_PANEL_SELECTOR = [
 ].join(',')
 
 export function isPlayerEndingPanelVisible(): boolean {
-  return Array.from(document.querySelectorAll<HTMLElement>(PLAYER_ENDING_PANEL_SELECTOR)).some((panel) => {
-    if (panel.classList.contains('bpx-state-hidden') || !panel.getClientRects().length)
-      return false
+  const panels = document.querySelectorAll<HTMLElement>(PLAYER_ENDING_PANEL_SELECTOR)
+  for (let i = 0; i < panels.length; i += 1) {
+    const panel = panels[i]
+    if (panel.hidden || panel.classList.contains('bpx-state-hidden')) continue
+    if (panel.style.display === 'none' || panel.style.visibility === 'hidden') continue
+    // B 站播完面板在播放中默认 display: block + visibility: hidden，先检查计算样式再调用 getClientRects，
+    // 避免播放期间每次检测都强制触发整页布局计算。
     const style = getComputedStyle(panel)
-    return style.display !== 'none' && style.visibility !== 'hidden' && style.visibility !== 'collapse'
-  })
+    if (
+      style.display === 'none' ||
+      style.visibility === 'hidden' ||
+      style.visibility === 'collapse'
+    ) {
+      continue
+    }
+    if (panel.getClientRects().length > 0) return true
+  }
+  return false
 }
 
 /** 播放器是否停在播完推荐页。此时不要再点全屏或搬宽屏，否则会把推荐页打回最后一帧。 */
 export function isPlayerShowingEndingRecommendation(): boolean {
-  if (isPlayerShowingAdvertisement())
-    return false
+  if (isPlayerShowingAdvertisement()) return false
 
-  if (isPlayerEndingPanelVisible())
-    return true
+  if (getVideoElement()?.ended) return true
 
-  return !!getVideoElement()?.ended
+  return isPlayerEndingPanelVisible()
 }
 
 /** 关闭 B 站原生的续播行为，让自定义播放独占视频结束后的切集。 */
-export function disableNativeEndPlaybackBehavior(videoType = detectVideoType()): void {
+export function disableNativeEndPlaybackBehavior(videoType = detectEndBehaviorVideoType()): void {
   captureNativeEndPlaybackBehavior(videoType)
   setLoopState(false)
-  if (usesPlaylistHandoff(videoType))
-    setPlaylistHandoffMode(false)
+  if (usesPlaylistHandoff(videoType)) setPlaylistHandoffMode(false)
   setAutoPlayState(false)
 }
 
 // 根据视频类型和设置应用自动连播状态
 export function applyAutoPlayByVideoType() {
-  const videoType = detectVideoType()
+  const videoType = detectEndBehaviorVideoType()
 
   // 自定义顺序/逆序/随机播放独占 ended 事件；播放器重建后继续关闭原生续播，
-  // 避免官方逻辑与扩展同时抢着切下一集。播完暂停/单集循环仍交给默认播放模式。
-  if (customEndPlaybackHandlerActive && doesEndBehaviorAllowCustomAdvance(videoType)) {
+  // 避免官方逻辑与扩展同时抢着切下一集。播完暂停/单集循环仍交给默认播放模式，
+  // 但用户在页面手动开启自定义播放开关时应尊重当前页面的临时覆盖。
+  if (
+    customEndPlaybackHandlerActive &&
+    canCustomPlayHandleCurrentEnd(customEndPlaybackManualOverride)
+  ) {
     disableNativeEndPlaybackBehavior(videoType)
     return
   }
@@ -938,17 +1174,40 @@ export function applyAutoPlayByVideoType() {
 
   nativeEndPlaybackSnapshot = null
 
-  // 如果用户手动修改过自动播放状态,跳过自动应用
+  // 如果用户手动修改过自动播放状态，在同一分 P / 合集 / 播放列表内保留该临时覆盖，
+  // 并在切集后重新同步播放器 handoff 与开关状态；切换到无关视频则恢复设置默认值。
   if (userManuallyChangedAutoPlay) {
-    return
+    if (pendingManualAutoPlayContextCheck) {
+      pendingManualAutoPlayContextCheck = false
+      const currentContextKey = getAutoPlayManualContextKey()
+      if (
+        !userManualAutoPlayContextKey ||
+        !currentContextKey ||
+        userManualAutoPlayContextKey !== currentContextKey
+      ) {
+        clearAutoPlayUserManualOverride()
+      }
+    }
+
+    if (userManuallyChangedAutoPlay) {
+      userManualAutoPlayContextKey = getAutoPlayManualContextKey() ?? userManualAutoPlayContextKey
+      if (userManualAutoPlayEnabled !== null) {
+        if (userManualAutoPlayEnabled) setLoopState(false)
+        if (usesPlaylistHandoff(videoType)) setPlaylistHandoffMode(userManualAutoPlayEnabled)
+        setAutoPlayState(userManualAutoPlayEnabled)
+      }
+      return
+    }
   }
 
-  // 分 P、合集、收藏列表和稍后再看优先使用播放器官方“自动切集”。
+  // 分 P、合集、收藏列表和稍后再看优先使用播放器官方“自动切集”，
+  // 同时同步页面可见的自动连播开关状态以保持设置与界面一致。
   if (usesPlaylistHandoff(videoType)) {
     switch (mode) {
       case 'autoPlay':
-        // 开启自动切集
+        // 开启自动切集并同步页面开关；播完合集/分 P 后的推荐视频仍由结束面板检查取消。
         setPlaylistHandoffMode(true)
+        setAutoPlayState(true)
         break
       case 'autoPlayWithRecommend':
         // 官方自动切集负责列表内续播，侧栏自动连播负责列表结束后的推荐。
@@ -1003,7 +1262,7 @@ export function playPause(player?: Element) {
   if (player) {
     const playBtn = player.querySelector(_videoClassTag.playBtn)
     if (playBtn) {
-      (playBtn as HTMLElement).click()
+      ;(playBtn as HTMLElement).click()
       return
     }
   }
@@ -1013,7 +1272,7 @@ export function playPause(player?: Element) {
   if (autoPlayer) {
     const playBtn = autoPlayer.querySelector(_videoClassTag.playBtn)
     if (playBtn) {
-      (playBtn as HTMLElement).click()
+      ;(playBtn as HTMLElement).click()
       return
     }
   }
@@ -1021,28 +1280,29 @@ export function playPause(player?: Element) {
   // 最后备用方案：直接操作视频元素
   const video = getVideoElement()
   if (video) {
-    if (video.paused)
-      video.play()
-    else
-      video.pause()
+    if (video.paused) video.play()
+    else video.pause()
   }
 }
 
 // 步进/步退
 export function stepSeek(forward: boolean, seconds: number) {
   const video = getVideoElement()
-  if (!video || video.readyState === 0 || !Number.isFinite(video.duration) || (seconds < 1 && !video.paused))
+  if (
+    !video ||
+    video.readyState === 0 ||
+    !Number.isFinite(video.duration) ||
+    (seconds < 1 && !video.paused)
+  )
     return
 
   if (forward) {
     video.currentTime = Math.min(video.currentTime + seconds, video.duration - 1)
-  }
-  else {
+  } else {
     if (video.duration === video.currentTime) {
       // 如果在视频末尾，使用左箭头事件
       simulateArrowKey(false)
-    }
-    else {
+    } else {
       video.currentTime = Math.max(video.currentTime - seconds, 0)
     }
   }
@@ -1052,7 +1312,7 @@ export function stepSeek(forward: boolean, seconds: number) {
 export function simulateArrowKey(isRight: boolean) {
   const videoArea = document.querySelector(_videoClassTag.videoArea)
   if (videoArea) {
-    (videoArea as HTMLElement).click()
+    ;(videoArea as HTMLElement).click()
   }
 
   const keyOptions = {
@@ -1074,7 +1334,7 @@ export function simulateArrowKey(isRight: boolean) {
 export function seekToPercent(percent: number) {
   const video = getVideoElement()
   if (video && video.readyState !== 0 && Number.isFinite(video.duration)) {
-    video.currentTime = video.duration / 10 * percent
+    video.currentTime = (video.duration / 10) * percent
   }
 }
 
@@ -1084,7 +1344,7 @@ export function toggleMute(player: Element) {
   if (muteBtn) {
     const firstChild = muteBtn.firstElementChild
     if (firstChild) {
-      (firstChild as HTMLElement).click()
+      ;(firstChild as HTMLElement).click()
     }
 
     const video = getVideoElement()
@@ -1099,15 +1359,19 @@ export function toggleMute(player: Element) {
 // 切换画中画
 export async function togglePictureInPicture() {
   const video = getVideoElement()
-  if (video && document.pictureInPictureEnabled && !video.disablePictureInPicture && video.readyState !== 0) {
+  if (
+    video &&
+    document.pictureInPictureEnabled &&
+    !video.disablePictureInPicture &&
+    video.readyState !== 0
+  ) {
     if (document.fullscreenElement) {
       await document.exitFullscreen()
     }
 
     if (document.pictureInPictureElement) {
       document.exitPictureInPicture()
-    }
-    else {
+    } else {
       video.requestPictureInPicture()
     }
   }
@@ -1115,25 +1379,33 @@ export async function togglePictureInPicture() {
 
 // 切换关灯
 export function toggleLight() {
-  const lightBtn = document.querySelector('.bpx-player-ctrl-setting-lightoff input[type=checkbox], .bilibili-player-video-btn-setting-right-others-content-lightoff input[type=checkbox], .squirtle-lightoff')
+  const lightBtn = document.querySelector(
+    '.bpx-player-ctrl-setting-lightoff input[type=checkbox], .bilibili-player-video-btn-setting-right-others-content-lightoff input[type=checkbox], .squirtle-lightoff',
+  )
   if (lightBtn) {
-    (lightBtn as HTMLElement).click()
+    ;(lightBtn as HTMLElement).click()
     return
   }
 
   const settingBtn = document.querySelector('.bilibili-player-video-btn-setting')
   if (settingBtn) {
-    settingBtn.addEventListener('mouseover', () => {
-      setTimeout(() => {
-        settingBtn.dispatchEvent(new MouseEvent('mouseout'))
+    settingBtn.addEventListener(
+      'mouseover',
+      () => {
         setTimeout(() => {
-          const lightBtn = document.querySelector('.bpx-player-ctrl-setting-lightoff input[type=checkbox], .bilibili-player-video-btn-setting-right-others-content-lightoff input[type=checkbox], .squirtle-lightoff')
-          if (lightBtn) {
-            (lightBtn as HTMLElement).click()
-          }
-        }, 100)
-      }, 150)
-    }, { once: true })
+          settingBtn.dispatchEvent(new MouseEvent('mouseout'))
+          setTimeout(() => {
+            const lightBtn = document.querySelector(
+              '.bpx-player-ctrl-setting-lightoff input[type=checkbox], .bilibili-player-video-btn-setting-right-others-content-lightoff input[type=checkbox], .squirtle-lightoff',
+            )
+            if (lightBtn) {
+              ;(lightBtn as HTMLElement).click()
+            }
+          }, 100)
+        }, 150)
+      },
+      { once: true },
+    )
 
     settingBtn.dispatchEvent(new MouseEvent('mouseover'))
   }
@@ -1142,35 +1414,38 @@ export function toggleLight() {
 // 切换字幕
 export function toggleCaption() {
   const closeSwitch = document.querySelector<HTMLElement>('.bpx-player-ctrl-subtitle-close-switch')
-  const languageItem = document.querySelector<HTMLElement>('.bpx-player-ctrl-subtitle-language-item')
+  const languageItem = document.querySelector<HTMLElement>(
+    '.bpx-player-ctrl-subtitle-language-item',
+  )
 
   if (closeSwitch && languageItem) {
     const isClosed = closeSwitch.classList.contains('bpx-state-active')
     if (isClosed) {
       languageItem.click()
-    }
-    else {
+    } else {
       closeSwitch.click()
     }
-    if (settings.value.defaultCaptionState === 'remember')
-      saveCaptionState(isClosed)
+    if (settings.value.defaultCaptionState === 'remember') saveCaptionState(isClosed)
     return
   }
 
   let captionBtn = document.querySelector('.bilibili-player-iconfont-subtitle')
   if (captionBtn) {
     if (captionBtn.nextElementSibling) {
-      (captionBtn as HTMLElement).click()
-    }
-    else {
+      ;(captionBtn as HTMLElement).click()
+    } else {
       const parent = captionBtn.parentElement
       if (parent) {
-        parent.addEventListener('mouseover', () => {
-          setTimeout(() => {
-            parent.dispatchEvent(new MouseEvent('mouseout'))
-            setTimeout(() => (captionBtn as HTMLElement).click(), 500)
-          }, 150)
-        }, { once: true })
+        parent.addEventListener(
+          'mouseover',
+          () => {
+            setTimeout(() => {
+              parent.dispatchEvent(new MouseEvent('mouseout'))
+              setTimeout(() => (captionBtn as HTMLElement).click(), 500)
+            }, 150)
+          },
+          { once: true },
+        )
 
         parent.dispatchEvent(new MouseEvent('mouseover'))
       }
@@ -1180,13 +1455,13 @@ export function toggleCaption() {
 
   captionBtn = document.querySelector('.bpx-player-ctrl-subtitle span')
   if (captionBtn) {
-    (captionBtn as HTMLElement).click()
+    ;(captionBtn as HTMLElement).click()
     return
   }
 
   const subtitleWrap = document.querySelector('.squirtle-subtitle-wrap')
   if (subtitleWrap && subtitleWrap.firstElementChild) {
-    (subtitleWrap.firstElementChild as HTMLElement).click()
+    ;(subtitleWrap.firstElementChild as HTMLElement).click()
     return
   }
 
@@ -1194,57 +1469,198 @@ export function toggleCaption() {
   showState(t('player_state.no_captions'))
 }
 
+function getPlaybackRateNavigationKey(url = location.href): string {
+  try {
+    const urlObj = new URL(url)
+    const semanticParams = ['avid', 'bvid', 'cid', 'ep_id', 'oid', 'p', 'page', 'season_id']
+    const params = new URLSearchParams()
+    for (const param of semanticParams) {
+      const value = urlObj.searchParams.get(param)
+      if (value !== null) params.set(param, value)
+    }
+    const query = params.toString()
+    return `${urlObj.origin}${urlObj.pathname}${query ? `?${query}` : ''}`
+  } catch {
+    return url.split('?')[0].split('#')[0]
+  }
+}
+
+function isDefaultPlaybackRateActive(): boolean {
+  return !settings.value.rememberPlaybackRate && settings.value.enableDefaultPlaybackRate
+}
+
+function ensurePlaybackRateManualClickMonitor() {
+  if (playbackRateManualClickMonitored) return
+  playbackRateManualClickMonitored = true
+  document.addEventListener(
+    'click',
+    (event) => {
+      if (!event.isTrusted || !isDefaultPlaybackRateActive() || !(event.target instanceof Element))
+        return
+      if (!event.target.closest(PLAYBACK_RATE_MENU_ITEM_SELECTOR)) return
+      manualPlaybackRateNavigationKey = getPlaybackRateNavigationKey()
+    },
+    true,
+  )
+}
+
+function applyConfiguredPlaybackRate(video: HTMLVideoElement) {
+  if (settings.value.rememberPlaybackRate) {
+    // 确保倍速值在有效范围内
+    const savedRate = settings.value.savedPlaybackRate
+    if (savedRate >= 0.25 && savedRate <= 5) {
+      // B 站站内切换推荐视频时会复用 video 元素并重新加载媒体资源。
+      // 媒体加载会将 playbackRate 恢复为 defaultPlaybackRate，因此两者都要同步。
+      video.defaultPlaybackRate = savedRate
+      video.playbackRate = savedRate
+    }
+    return
+  }
+
+  if (!settings.value.enableDefaultPlaybackRate) return
+
+  const currentKey = getPlaybackRateNavigationKey()
+  if (manualPlaybackRateNavigationKey === currentKey) return
+  // 切换到新视频后清除上一条视频的手动覆盖标记，避免返回旧视频时误跳过默认倍速。
+  manualPlaybackRateNavigationKey = null
+
+  const defaultRate = normalizePlaybackRate(settings.value.defaultPlaybackRate)
+  if (video.defaultPlaybackRate !== defaultRate) video.defaultPlaybackRate = defaultRate
+  if (video.playbackRate !== defaultRate) video.playbackRate = defaultRate
+}
+
+function cancelPendingStablePlaybackRate() {
+  if (pendingStablePlaybackRateTimer !== undefined) {
+    window.clearTimeout(pendingStablePlaybackRateTimer)
+    pendingStablePlaybackRateTimer = undefined
+  }
+}
+
+// 仅在非 1x 倍速停留一段时间后才记录为稳定倍速，避免把连续调节或拖动滑块的过渡值当作切换目标。
+function scheduleStablePlaybackRateCapture(
+  video: HTMLVideoElement,
+  navigationKey = getPlaybackRateNavigationKey(),
+) {
+  cancelPendingStablePlaybackRate()
+  const rate = normalizePlaybackRate(video.playbackRate)
+  if (rate === 1) return
+
+  pendingStablePlaybackRateTimer = window.setTimeout(() => {
+    pendingStablePlaybackRateTimer = undefined
+    const activeVideo = getVideoElement()
+    if (!activeVideo) return
+    const activeNavigationKey = getPlaybackRateNavigationKey()
+    if (activeNavigationKey !== navigationKey) return
+    const currentRate = normalizePlaybackRate(activeVideo.playbackRate)
+    if (currentRate === rate && currentRate !== 1) {
+      stableNonOnePlaybackRate = { navigationKey, rate: currentRate }
+    }
+  }, PLAYBACK_RATE_STABLE_DELAY_MS)
+}
+
+export function startPlaybackRateToggleMonitoring() {
+  if (playbackRateToggleMonitorInstalled) {
+    const video = getVideoElement()
+    if (video) scheduleStablePlaybackRateCapture(video)
+    return
+  }
+  playbackRateToggleMonitorInstalled = true
+
+  const handleVideoRateEvent = (event: Event) => {
+    if (!(event.target instanceof Element)) return
+    const video = getVideoElement()
+    if (!video || event.target !== video) return
+    scheduleStablePlaybackRateCapture(video)
+  }
+
+  document.addEventListener('ratechange', handleVideoRateEvent, true)
+  document.addEventListener('loadedmetadata', handleVideoRateEvent, true)
+
+  const video = getVideoElement()
+  if (video) scheduleStablePlaybackRateCapture(video)
+}
+
+function applyPlaybackRate(
+  rate: number,
+  video: HTMLVideoElement,
+  navigationKey = getPlaybackRateNavigationKey(),
+): boolean {
+  if (!Number.isFinite(rate)) return false
+  const nextRate = normalizePlaybackRate(rate)
+  video.playbackRate = nextRate
+  if (settings.value.rememberPlaybackRate) {
+    video.defaultPlaybackRate = nextRate
+    settings.value.savedPlaybackRate = nextRate
+  } else if (settings.value.enableDefaultPlaybackRate) {
+    manualPlaybackRateNavigationKey = navigationKey
+    video.defaultPlaybackRate = nextRate
+  }
+  return true
+}
+
 // 改变播放速度
+export function setPlaybackRate(rate: number, video = getVideoElement()): boolean {
+  if (!video) return false
+  const navigationKey = getPlaybackRateNavigationKey()
+  if (!applyPlaybackRate(rate, video, navigationKey)) return false
+  scheduleStablePlaybackRateCapture(video, navigationKey)
+  return true
+}
+
 export function changePlaybackRate(increase: boolean) {
   const video = getVideoElement()
-  if (!video)
-    return
+  if (!video) return
 
-  const speedStep = 0.25
-
-  if (increase) {
-    if (video.playbackRate < 5) {
-      video.playbackRate = Number.parseFloat((video.playbackRate + speedStep).toFixed(2))
-    }
-  }
-  else {
-    const newRate = Number.parseFloat((video.playbackRate - speedStep).toFixed(2))
-    if (newRate >= 0.25) {
-      video.playbackRate = newRate
-    }
-  }
+  const speedStep = normalizePlaybackRateStep(settings.value.playbackRateStep)
+  setPlaybackRate(video.playbackRate + (increase ? speedStep : -speedStep), video)
 
   showState(t('player_state.speed', { rate: video.playbackRate }))
 }
 
-// 重置播放速度
-export function resetPlaybackRate() {
+// 切换播放速度：非 1x 时切回 1x 并记住原倍速，1x 时恢复上次稳定倍速
+export function togglePlaybackRate() {
   const video = getVideoElement()
-  if (video) {
-    video.playbackRate = 1
-    showState(t('player_state.speed', { rate: 1 }))
+  if (!video) return
+
+  const navigationKey = getPlaybackRateNavigationKey()
+  const currentRate = normalizePlaybackRate(video.playbackRate)
+  if (currentRate !== 1) {
+    cancelPendingStablePlaybackRate()
+    if (applyPlaybackRate(1, video, navigationKey)) {
+      stableNonOnePlaybackRate = { navigationKey, rate: currentRate }
+      showState(t('player_state.speed', { rate: video.playbackRate }))
+    }
+    return
+  }
+
+  const targetRate =
+    stableNonOnePlaybackRate?.navigationKey === navigationKey && stableNonOnePlaybackRate.rate !== 1
+      ? stableNonOnePlaybackRate.rate
+      : 1
+
+  cancelPendingStablePlaybackRate()
+  if (applyPlaybackRate(targetRate, video, navigationKey)) {
+    showState(t('player_state.speed', { rate: video.playbackRate }))
   }
 }
 
-// 应用记住的倍速
+// 静默恢复记住的倍速或应用默认倍速，播放器初始化时可能多次调用。
 export function applyRememberedPlaybackRate() {
-  if (applyRateRetryTimer !== undefined)
-    window.clearTimeout(applyRateRetryTimer)
+  if (applyRateRetryTimer !== undefined) window.clearTimeout(applyRateRetryTimer)
   applyRateRetryTimer = undefined
   applyRateRetryCount = 0
   tryApplyRememberedPlaybackRate()
 }
 
 function tryApplyRememberedPlaybackRate() {
-  if (!settings.value.rememberPlaybackRate) {
+  if (!settings.value.rememberPlaybackRate && !settings.value.enableDefaultPlaybackRate) {
     applyRateRetryCount = 0
     return
   }
 
   const video = getVideoElement()
   if (!video) {
-    if (applyRateRetryCount >= VIDEO_RETRY_MAX_ATTEMPTS)
-      return
+    if (applyRateRetryCount >= VIDEO_RETRY_MAX_ATTEMPTS) return
     applyRateRetryCount++
     applyRateRetryTimer = window.setTimeout(() => {
       applyRateRetryTimer = undefined
@@ -1254,39 +1670,28 @@ function tryApplyRememberedPlaybackRate() {
   }
   applyRateRetryCount = 0
 
-  // 确保倍速值在有效范围内
-  const savedRate = settings.value.savedPlaybackRate
-  if (savedRate >= 0.25 && savedRate <= 5) {
-    // B 站站内切换推荐视频时会复用 video 元素并重新加载媒体资源。
-    // 媒体加载会将 playbackRate 恢复为 defaultPlaybackRate，因此两者都要同步。
-    video.defaultPlaybackRate = savedRate
-    video.playbackRate = savedRate
-    // 只在倍速不是1时显示状态
-    if (savedRate !== 1) {
-      showState(t('player_state.speed', { rate: savedRate }))
-    }
-  }
+  applyConfiguredPlaybackRate(video)
 }
 
 // 监听播放器倍速变化并记录（监听所有倍速变化，包括播放器UI操作）
 export function startPlaybackRateMonitoring() {
-  if (rateMonitorRetryTimer !== undefined)
-    window.clearTimeout(rateMonitorRetryTimer)
+  if (rateMonitorRetryTimer !== undefined) window.clearTimeout(rateMonitorRetryTimer)
   rateMonitorRetryTimer = undefined
   rateMonitorRetryCount = 0
   tryStartPlaybackRateMonitoring()
 }
 
 function tryStartPlaybackRateMonitoring() {
-  if (!settings.value.rememberPlaybackRate) {
+  if (!settings.value.rememberPlaybackRate && !settings.value.enableDefaultPlaybackRate) {
     rateMonitorRetryCount = 0
     return
   }
 
+  ensurePlaybackRateManualClickMonitor()
+
   const video = getVideoElement()
   if (!video) {
-    if (rateMonitorRetryCount >= VIDEO_RETRY_MAX_ATTEMPTS)
-      return
+    if (rateMonitorRetryCount >= VIDEO_RETRY_MAX_ATTEMPTS) return
     rateMonitorRetryCount++
     rateMonitorRetryTimer = window.setTimeout(() => {
       rateMonitorRetryTimer = undefined
@@ -1311,24 +1716,23 @@ function tryStartPlaybackRateMonitoring() {
       if (currentRate >= 0.25 && currentRate <= 5) {
         settings.value.savedPlaybackRate = currentRate
         // 让同一个 video 加载下一条推荐视频时沿用当前倍速，而不是回落到 1。
-        if (video.defaultPlaybackRate !== currentRate)
-          video.defaultPlaybackRate = currentRate
+        if (video.defaultPlaybackRate !== currentRate) video.defaultPlaybackRate = currentRate
       }
+    } else if (
+      settings.value.enableDefaultPlaybackRate &&
+      manualPlaybackRateNavigationKey === getPlaybackRateNavigationKey()
+    ) {
+      const currentRate = video.playbackRate
+      // 当前视频已由用户手动改速时同步 defaultPlaybackRate，避免切换清晰度等媒体重载把速度拉回默认倍速。
+      if (currentRate >= 0.25 && currentRate <= 5 && video.defaultPlaybackRate !== currentRate)
+        video.defaultPlaybackRate = currentRate
     }
   })
 
   // 部分播放器更新会替换媒体资源但保留 video 节点；元数据就绪后再同步一次，
   // 覆盖播放器初始化期间对 playbackRate 的重设。
   video.addEventListener('loadedmetadata', () => {
-    if (!settings.value.rememberPlaybackRate)
-      return
-
-    const savedRate = settings.value.savedPlaybackRate
-    if (savedRate < 0.25 || savedRate > 5)
-      return
-
-    video.defaultPlaybackRate = savedRate
-    video.playbackRate = savedRate
+    applyConfiguredPlaybackRate(video)
   })
 }
 
@@ -1337,16 +1741,14 @@ export function replay() {
   const video = getVideoElement()
   if (video) {
     video.currentTime = 0
-    if (video.paused)
-      video.play()
+    if (video.paused) video.play()
   }
 }
 
 // 调整视频大小
 export function adjustVideoSize(direction: number) {
   const video = getVideoElement()
-  if (!video)
-    return
+  if (!video) return
 
   let width = video.style.width
   if (width === '') {
@@ -1356,12 +1758,10 @@ export function adjustVideoSize(direction: number) {
   if (direction > 0) {
     // 增大
     video.style.width = width === '50%' ? '75%' : '100%'
-  }
-  else if (direction < 0) {
+  } else if (direction < 0) {
     // 减小
     video.style.width = width === '100%' ? '75%' : '50%'
-  }
-  else {
+  } else {
     // 重置
     video.style.width = '100%'
   }
@@ -1373,7 +1773,13 @@ export function adjustVideoSize(direction: number) {
 export function showDanmuState() {
   const danmuBtn = document.querySelector(_videoClassTag.danmuBtn)
   if (danmuBtn) {
-    showState(t('player_state.danmaku', { state: (danmuBtn as HTMLInputElement).checked ? t('player_state.on') : t('player_state.off') }))
+    showState(
+      t('player_state.danmaku', {
+        state: (danmuBtn as HTMLInputElement).checked
+          ? t('player_state.on')
+          : t('player_state.off'),
+      }),
+    )
   }
 }
 
@@ -1381,7 +1787,8 @@ export function showDanmuState() {
 export function toggleVideoTitle() {
   if (!titleElement) {
     titleElement = document.createElement('div')
-    titleElement.style.cssText = 'display: none; position: absolute; z-index: 99; top: 0px; left: 50%; transform: translateX(-50%); padding: 4px 8px; background-color: rgba(8, 8, 8, 0.75); color: white; font-size: 22px;'
+    titleElement.style.cssText =
+      'display: none; position: absolute; z-index: 99; top: 0px; left: 50%; transform: translateX(-50%); padding: 4px 8px; background-color: rgba(8, 8, 8, 0.75); color: white; font-size: 22px;'
   }
 
   const stateContainer = document.querySelector(_videoClassTag.state)
@@ -1397,15 +1804,12 @@ export function toggleVideoTitle() {
     if (titleElement.style.display === 'none') {
       if (subtitleElement && subtitleElement.getAttribute('title'))
         titleElement.textContent = `${titleElement2.textContent} - ${subtitleElement.getAttribute('title')}`
-      else
-        titleElement.textContent = titleElement2.textContent
+      else titleElement.textContent = titleElement2.textContent
       titleElement.style.display = 'block'
-    }
-    else {
+    } else {
       titleElement.style.display = 'none'
     }
-  }
-  else {
+  } else {
     titleElement.style.display = 'none'
   }
 }
@@ -1414,13 +1818,17 @@ export function toggleVideoTitle() {
 export function toggleVideoTime() {
   if (!timeElement) {
     timeElement = document.createElement('div')
-    timeElement.style.cssText = 'display: none; position: absolute; z-index: 99; bottom: 55px; right: 20px; padding: 4px 8px; background-color: rgba(8, 8, 8, 0.75); color: white; font-size: 16px; border-radius: 4px;'
+    timeElement.style.cssText =
+      'display: none; position: absolute; z-index: 99; bottom: 55px; right: 20px; padding: 4px 8px; background-color: rgba(8, 8, 8, 0.75); color: white; font-size: 16px; border-radius: 4px;'
   }
 
   if (timeElement.style.display === 'none') {
+    if (timeInterval) {
+      clearTimeout(timeInterval)
+      timeInterval = null
+    }
     showVideoTime(true)
-  }
-  else {
+  } else {
     timeElement.style.display = 'none'
     if (timeInterval) {
       clearTimeout(timeInterval)
@@ -1451,8 +1859,7 @@ export function showVideoTime(firstShow = false) {
 
     timeElement!.textContent = timeText
     timeInterval = window.setTimeout(showVideoTime, 1000)
-  }
-  else {
+  } else {
     timeInterval = null
     if (timeElement) {
       timeElement.style.display = 'none'
@@ -1464,13 +1871,13 @@ export function showVideoTime(firstShow = false) {
 export function toggleClockTime() {
   if (!clockElement) {
     clockElement = document.createElement('div')
-    clockElement.style.cssText = 'display: none; position: absolute; z-index: 99; top: 10px; right: 20px; padding: 4px 8px; background-color: rgba(8, 8, 8, 0.75); color: white; font-size: 16px; border-radius: 4px;'
+    clockElement.style.cssText =
+      'display: none; position: absolute; z-index: 99; top: 10px; right: 20px; padding: 4px 8px; background-color: rgba(8, 8, 8, 0.75); color: white; font-size: 16px; border-radius: 4px;'
   }
 
   if (clockElement.style.display === 'none') {
     showClockTime(true)
-  }
-  else {
+  } else {
     clockElement.style.display = 'none'
     if (clockInterval) {
       clearInterval(clockInterval)
@@ -1504,8 +1911,7 @@ export function showClockTime(firstShow = false) {
     if (!clockInterval) {
       clockInterval = window.setInterval(showClockTime, 1000)
     }
-  }
-  else {
+  } else {
     if (clockInterval) {
       clearInterval(clockInterval)
       clockInterval = null
@@ -1527,7 +1933,9 @@ function findUpElement(): HTMLAnchorElement | null {
   const upPanelContainer = document.querySelector('.up-panel-container')
   if (upPanelContainer) {
     // 在容器内查找 .up-name[href*="space.bilibili.com"] 链接
-    const upLinkElement = upPanelContainer.querySelector('.up-name[href*="space.bilibili.com"]') as HTMLAnchorElement
+    const upLinkElement = upPanelContainer.querySelector(
+      '.up-name[href*="space.bilibili.com"]',
+    ) as HTMLAnchorElement
     if (upLinkElement && upLinkElement.href) {
       return upLinkElement
     }
@@ -1538,7 +1946,9 @@ function findUpElement(): HTMLAnchorElement | null {
       const staffInfo = staffInfos[i]
       const infoTag = staffInfo.querySelector('.info-tag')
       if (infoTag && infoTag.textContent?.trim() === 'UP主') {
-        const staffLink = staffInfo.querySelector('a[href*="space.bilibili.com"]') as HTMLAnchorElement
+        const staffLink = staffInfo.querySelector(
+          'a[href*="space.bilibili.com"]',
+        ) as HTMLAnchorElement
         if (staffLink && staffLink.href) {
           return staffLink
         }
@@ -1550,7 +1960,9 @@ function findUpElement(): HTMLAnchorElement | null {
   const videoStaffsContainer = document.querySelector('.video-staffs-container')
   if (videoStaffsContainer) {
     // 查找带有 info-title 为 "UP主" 的 video-staffs-info 结构
-    const staffInfos = videoStaffsContainer.querySelectorAll('.video-staffs-info[href*="space.bilibili.com"]')
+    const staffInfos = videoStaffsContainer.querySelectorAll(
+      '.video-staffs-info[href*="space.bilibili.com"]',
+    )
     for (let i = 0; i < staffInfos.length; i++) {
       const staffInfo = staffInfos[i] as HTMLAnchorElement
       const infoTitle = staffInfo.querySelector('.info-title')
@@ -1561,7 +1973,9 @@ function findUpElement(): HTMLAnchorElement | null {
   }
 
   // 如果都没找到，回退到原来的查找方式
-  const upLinkElement = document.querySelector('.up-name[href*="space.bilibili.com"]') as HTMLAnchorElement
+  const upLinkElement = document.querySelector(
+    '.up-name[href*="space.bilibili.com"]',
+  ) as HTMLAnchorElement
   if (upLinkElement && upLinkElement.href) {
     return upLinkElement
   }
@@ -1612,7 +2026,7 @@ export function getUpName(): string | null {
 }
 
 // 获取UP主完整信息
-export function getUpInfo(): { uid: string | null, name: string | null } {
+export function getUpInfo(): { uid: string | null; name: string | null } {
   const upElement = findUpElement()
   if (upElement) {
     return {
@@ -1693,8 +2107,7 @@ export function isInteractiveVideo(): boolean {
     }
 
     return false
-  }
-  catch (error) {
+  } catch (error) {
     console.error('检查互动视频时出错:', error)
     return false
   }
@@ -1709,21 +2122,13 @@ function checkAndCancelAutoPlayForRecommendation() {
   }
 
   // 检测当前视频类型,只在分P和合集视频中生效
-  const videoType = detectVideoType()
+  const videoType = detectEndBehaviorVideoType()
   if (videoType !== VideoType.MULTIPART && videoType !== VideoType.COLLECTION) {
     return
   }
 
   // 获取当前视频类型对应的自动播放模式
-  let mode: AutoPlayMode = 'default'
-  switch (videoType) {
-    case VideoType.MULTIPART:
-      mode = settings.value.autoPlayMultipart
-      break
-    case VideoType.COLLECTION:
-      mode = settings.value.autoPlayCollection
-      break
-  }
+  const mode = getAutoPlayModeForVideoType(videoType)
 
   // 如果是"自动播放(含推荐)"模式，不取消推荐视频的自动播放
   if (mode === 'autoPlayWithRecommend') {
@@ -1756,7 +2161,9 @@ function checkAndCancelAutoPlayForRecommendation() {
 
   // 如果是推广视频，点击取消连播按钮
   if (isRecommendedVideo) {
-    const cancelButton = document.querySelector('.bpx-player-ending-related-item-cancel') as HTMLElement
+    const cancelButton = document.querySelector(
+      '.bpx-player-ending-related-item-cancel',
+    ) as HTMLElement
     if (cancelButton) {
       cancelButton.click()
     }
@@ -1765,8 +2172,7 @@ function checkAndCancelAutoPlayForRecommendation() {
 
 // 监听视频结束事件并自动退出全屏
 export function startAutoExitFullscreenMonitoring() {
-  if (autoExitRetryTimer !== undefined)
-    window.clearTimeout(autoExitRetryTimer)
+  if (autoExitRetryTimer !== undefined) window.clearTimeout(autoExitRetryTimer)
   autoExitRetryTimer = undefined
   autoExitRetryCount = 0
   tryStartAutoExitFullscreenMonitoring()
@@ -1775,8 +2181,7 @@ export function startAutoExitFullscreenMonitoring() {
 function tryStartAutoExitFullscreenMonitoring() {
   const video = getVideoElement()
   if (!video) {
-    if (autoExitRetryCount >= VIDEO_RETRY_MAX_ATTEMPTS)
-      return
+    if (autoExitRetryCount >= VIDEO_RETRY_MAX_ATTEMPTS) return
     autoExitRetryCount++
     autoExitRetryTimer = window.setTimeout(() => {
       autoExitRetryTimer = undefined
@@ -1793,7 +2198,7 @@ function tryStartAutoExitFullscreenMonitoring() {
   video.setAttribute('bewly-auto-exit-listener', 'true')
 
   // 监听视频结束事件
-  video.addEventListener('ended', async () => {
+  video.addEventListener('ended', () => {
     // 如果是互动视频，不处理（因为URL变化会由pushstate处理）
     if (isInteractiveVideo()) {
       return
@@ -1808,7 +2213,7 @@ function tryStartAutoExitFullscreenMonitoring() {
     // 非互动视频且开启了自动退出全屏
     if (settings.value.autoExitFullscreenOnEnd) {
       // 单集循环、随机播放、自动连播等播放行为优先级高于自动退出全屏
-      if (await hasHigherPriorityEndPlaybackBehavior()) {
+      if (hasHigherPriorityEndPlaybackBehavior()) {
         return
       }
 
@@ -1817,9 +2222,8 @@ function tryStartAutoExitFullscreenMonitoring() {
         // 退出浏览器全屏
         if (document.exitFullscreen) {
           document.exitFullscreen()
-        }
-        else if ((document as any).webkitExitFullscreen) {
-          (document as any).webkitExitFullscreen()
+        } else if ((document as any).webkitExitFullscreen) {
+          ;(document as any).webkitExitFullscreen()
         }
       }
 

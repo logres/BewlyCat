@@ -4,20 +4,42 @@ import type { ComponentPublicInstance, Ref } from 'vue'
 
 import Empty from '~/components/Empty.vue'
 import Loading from '~/components/Loading.vue'
+import {
+  getTopBarPopViewAllHref,
+  shouldInterceptTopBarPopViewAllClick,
+} from '~/components/TopBar/composables/useTopBarInteraction'
+import WatchLaterCoverButton from '~/components/WatchLaterCoverButton.vue'
 import { useOptimizedScroll } from '~/composables/useOptimizedScroll'
 import { useTopBarStore } from '~/stores/topBarStore'
 import api from '~/utils/api'
-import { calcCurrentTime } from '~/utils/dataFormatter'
+import { localizeBilibiliUrl } from '~/utils/bilibiliLocale'
+import {
+  calcCurrentTime,
+  formatUnixDate,
+  formatUnixDateTime,
+  isValidUnixTimestamp,
+} from '~/utils/dataFormatter'
+import { rememberDefaultFavoriteFolderId } from '~/utils/favoriteFolderUrl'
 import { getUserID, removeHttpFromUrl, scrollToTop } from '~/utils/main'
 
 import type { FavoriteCategory, FavoriteResource } from '../../types'
+import PopMediaCard from './PopMediaCard.vue'
+
+const emit = defineEmits<{ viewAllClick: [event: MouseEvent] }>()
 
 const favoriteCategories = reactive<Array<FavoriteCategory>>([])
 const favoriteResources = reactive<Array<FavoriteResource>>([])
 
 const activatedMediaId = ref<number>(0)
 const activatedFavoriteTitle = ref<string>()
-const currentPageNum = ref<number>(1)
+// 页码只在请求成功后推进，失败重试仍请求同一页。
+const currentPageNum = ref(0)
+const resourcesMediaId = ref<number>()
+const failedResourcesPage = ref<number>()
+const isReplacingResources = ref(false)
+const resourceListBlocked = computed(
+  () => isReplacingResources.value || resourcesMediaId.value !== activatedMediaId.value,
+)
 
 const isLoading = ref<boolean>(false)
 // when noMoreContent is true, the user can't scroll down to load more content
@@ -32,26 +54,25 @@ let favoriteResourcesRequestVersion = 0
 let categoryLabelResizeObserver: ResizeObserver | undefined
 
 const viewAllUrl = computed((): string => {
-  return `//space.bilibili.com/${getUserID()}/favlist?fid=${
-    activatedMediaId.value
-  }&ftype=create`
+  return getTopBarPopViewAllHref(
+    'favorites',
+    `//space.bilibili.com/${getUserID()}/favlist?fid=${activatedMediaId.value}&ftype=create`,
+  )
 })
 
 const playAllUrl = computed((): string => {
-  return `https://www.bilibili.com/list/ml${activatedMediaId.value}`
+  return localizeBilibiliUrl(`https://www.bilibili.com/list/ml${activatedMediaId.value}`)
 })
 
 watch(activatedMediaId, (newId, oldId) => {
-  if (newId === oldId)
-    return
+  if (newId === oldId) return
 
-  favoriteResources.length = 0
-  if (favoriteVideosWrap.value)
-    scrollToTop(favoriteVideosWrap.value)
+  if (favoriteVideosWrap.value) scrollToTop(favoriteVideosWrap.value)
 
-  currentPageNum.value = 1
+  currentPageNum.value = 0
   noMoreContent.value = false
-  void getFavoriteResources(true)
+  if (!newId) return
+  void getFavoriteResources(true, true)
 })
 
 watch(favoriteStateVersion, () => {
@@ -66,7 +87,7 @@ onMounted(() => {
       updateCategoryMarquee(categoryId, element)
     }
   })
-  categoryLabelElements.forEach(element => categoryLabelResizeObserver?.observe(element))
+  categoryLabelElements.forEach((element) => categoryLabelResizeObserver?.observe(element))
   initData()
 })
 
@@ -74,8 +95,7 @@ onBeforeUnmount(() => categoryLabelResizeObserver?.disconnect())
 
 function updateCategoryMarquee(categoryId: number, element: HTMLElement) {
   const textElement = element.querySelector<HTMLElement>('.favorite-category-label__text')
-  if (!textElement)
-    return
+  if (!textElement) return
 
   const overflowDistance = Math.ceil(textElement.scrollWidth - element.clientWidth)
   if (overflowDistance <= 1) {
@@ -90,7 +110,10 @@ function updateCategoryMarquee(categoryId: number, element: HTMLElement) {
   }
 }
 
-function setCategoryLabelRef(element: Element | ComponentPublicInstance | null, categoryId: number) {
+function setCategoryLabelRef(
+  element: Element | ComponentPublicInstance | null,
+  categoryId: number,
+) {
   const previousElement = categoryLabelElements.get(categoryId)
   if (previousElement && previousElement !== element)
     categoryLabelResizeObserver?.unobserve(previousElement)
@@ -107,12 +130,18 @@ function setCategoryLabelRef(element: Element | ComponentPublicInstance | null, 
 
 // 使用 useOptimizedScroll 处理滚动加载
 function handleReachBottom() {
-  if (isLoading.value || noMoreContent.value || favoriteResources.length === 0)
+  if (
+    isLoading.value ||
+    failedResourcesPage.value ||
+    resourceListBlocked.value ||
+    noMoreContent.value ||
+    favoriteResources.length === 0
+  ) {
     return
+  }
 
   if (activatedMediaId.value) {
-    currentPageNum.value++
-    getFavoriteResources()
+    void getFavoriteResources()
   }
 }
 
@@ -128,44 +157,47 @@ async function initData() {
 
 async function refreshFavoriteData() {
   const requestVersion = ++favoriteDataRequestVersion
-  const previousMediaId = activatedMediaId.value
   await getFavoriteCategories(requestVersion)
-  if (requestVersion !== favoriteDataRequestVersion)
-    return
+  if (requestVersion !== favoriteDataRequestVersion) return
 
-  const category = favoriteCategories.find(item => item.id === previousMediaId) || favoriteCategories[0]
+  // 等待分类请求期间用户可能切换，始终保留此刻的选择。
+  const category =
+    favoriteCategories.find((item) => item.id === activatedMediaId.value) || favoriteCategories[0]
   if (!category) {
     activatedMediaId.value = 0
     activatedFavoriteTitle.value = undefined
     favoriteResources.length = 0
+    resourcesMediaId.value = undefined
+    failedResourcesPage.value = undefined
+    currentPageNum.value = 0
     favoriteResourcesRequestVersion++
     isLoading.value = false
+    isReplacingResources.value = false
     return
   }
 
   if (activatedMediaId.value === category.id) {
     activatedFavoriteTitle.value = category.title
     refreshFavoriteResources()
-  }
-  else {
+  } else {
     changeCategory(category)
   }
 }
 
 async function getFavoriteCategories(requestVersion?: number) {
-  await api.favorite.getFavoriteCategories({
-    up_mid: getUserID(),
-  })
+  const uid = getUserID()
+  await api.favorite
+    .getFavoriteCategories({
+      up_mid: uid,
+    })
     .then((res) => {
-      if (requestVersion !== undefined && requestVersion !== favoriteDataRequestVersion)
-        return
+      if (requestVersion !== undefined && requestVersion !== favoriteDataRequestVersion) return
 
       if (res.code === 0) {
         favoriteCategories.length = 0
         favoriteCategories.push(...res.data.list)
-        noMoreContent.value = false
+        rememberDefaultFavoriteFolderId(uid, res.data.list)
       }
-      isLoading.value = false
     })
 }
 
@@ -173,13 +205,16 @@ async function getFavoriteCategories(requestVersion?: number) {
  * Get favorite video resources
  */
 async function getFavoriteResources(force = false, replace = false) {
-  if (isLoading.value && !force)
-    return
+  if (!activatedMediaId.value || (isLoading.value && !force)) return
+  // 只有当前收藏夹首屏成功后，才允许向其追加分页数据。
+  if (!replace && resourcesMediaId.value !== activatedMediaId.value) return
 
   const requestVersion = ++favoriteResourcesRequestVersion
   const mediaId = activatedMediaId.value
-  const pageNum = currentPageNum.value
+  const pageNum = replace ? 1 : currentPageNum.value + 1
   isLoading.value = true
+  isReplacingResources.value = replace
+  failedResourcesPage.value = undefined
 
   try {
     const res = await api.favorite.getFavoriteResources({
@@ -192,45 +227,56 @@ async function getFavoriteResources(force = false, replace = false) {
       return
 
     const { code, data } = res
-    if (code === 0) {
-      // 检查是否还有更多内容
-      if (data && 'has_more' in data && !data.has_more) {
-        noMoreContent.value = true
-      }
-      else {
-        noMoreContent.value = false
-      }
+    if (code !== 0) throw new Error(`加载收藏夹失败（code: ${code}）`)
+    // 检查是否还有更多内容
+    if (data && 'has_more' in data && !data.has_more) {
+      noMoreContent.value = true
+    } else {
+      noMoreContent.value = false
+    }
 
-      const medias = data && 'medias' in data && Array.isArray(data.medias)
+    const medias =
+      data && 'medias' in data && Array.isArray(data.medias)
         ? data.medias.filter((m: any) => m != null)
         : []
 
-      // 刷新时保留旧卡片，等新数据到达后再原子替换，避免 Pop 闪烁。
-      if (replace) {
-        favoriteResources.splice(0, favoriteResources.length, ...medias)
-      }
-      else if (medias.length > 0) {
-        favoriteResources.push(...medias)
-      }
-
-      if (medias.length === 0) {
-        // 如果没有数据返回，也标记为没有更多内容
-        noMoreContent.value = true
-      }
+    // 刷新时保留旧卡片，等新数据到达后再原子替换，避免 Pop 闪烁。
+    if (replace) {
+      favoriteResources.splice(0, favoriteResources.length, ...medias)
+      resourcesMediaId.value = mediaId
+    } else if (medias.length > 0) {
+      favoriteResources.push(...medias)
     }
-  }
-  catch (error) {
+
+    currentPageNum.value = pageNum
+    if (medias.length === 0) {
+      // 如果没有数据返回，也标记为没有更多内容
+      noMoreContent.value = true
+    }
+  } catch (error) {
+    if (requestVersion !== favoriteResourcesRequestVersion || mediaId !== activatedMediaId.value)
+      return
+    failedResourcesPage.value = pageNum
+    // 切换失败后不再展示上一收藏夹内容；同一收藏夹翻页/刷新失败保留已加载项。
+    if (resourcesMediaId.value !== mediaId) {
+      favoriteResources.length = 0
+      resourcesMediaId.value = undefined
+    }
     console.error('Failed to load favorite resources:', error)
-  }
-  finally {
-    if (requestVersion === favoriteResourcesRequestVersion)
+  } finally {
+    if (requestVersion === favoriteResourcesRequestVersion) {
       isLoading.value = false
+      isReplacingResources.value = false
+    }
   }
 }
 
 function refreshFavoriteResources() {
-  currentPageNum.value = 1
   void getFavoriteResources(true, true)
+}
+
+function retryFavoriteResources() {
+  void getFavoriteResources(false, failedResourcesPage.value === 1)
 }
 
 function changeCategory(categoryItem: FavoriteCategory) {
@@ -250,21 +296,19 @@ defineExpose({
 
 <template>
   <div
-    h="[calc(100vh-100px)]" max-h-500px overflow="hidden"
+    h="[calc(100vh-100px)]"
+    max-h-500px
+    overflow="hidden"
     bg="$bew-elevated"
     w="450px"
     pos="relative"
-    shadow="$bew-shadow-3"
-    border="1 $bew-popover-border-color"
+    shadow="[var(--bew-shadow-edge-glow-1),var(--bew-shadow-3)]"
+    border="1 $bew-border-color"
     class="favorites-pop bew-popover"
     flex="~ col"
   >
     <!-- top bar -->
-    <header
-      flex="~" items-center justify-between
-      p="x-6 y-5"
-      w="full"
-    >
+    <header flex="~" items-center justify-between p="x-6 y-5" w="full">
       <h3 cursor="pointer" font-600 @click="scrollToTop(favoriteVideosWrap)">
         {{ activatedFavoriteTitle }}
       </h3>
@@ -273,14 +317,20 @@ defineExpose({
         <ALink
           :href="playAllUrl"
           type="topBar"
-          flex="~" items="center"
+          class="bew-top-bar-pop-action"
+          flex="~"
+          items="center"
         >
           <span text="sm">{{ $t('common.play_all') }}</span>
         </ALink>
         <ALink
           :href="viewAllUrl"
           type="topBar"
-          flex="~" items="center"
+          :custom-click-event="shouldInterceptTopBarPopViewAllClick('favorites')"
+          class="bew-top-bar-pop-action"
+          flex="~"
+          items="center"
+          @click="(event: MouseEvent) => emit('viewAllClick', event)"
         >
           <span text="sm">{{ $t('common.view_all') }}</span>
         </ALink>
@@ -288,40 +338,32 @@ defineExpose({
     </header>
 
     <main flex="~" flex-1 min-h-0>
-      <aside
-        w="140px" h-full overflow="y-auto"
-        flex="shrink-0"
-        p="2"
-      >
-        <ul grid="~ cols-1">
-          <li
-            v-for="item in favoriteCategories"
-            :key="item.id"
-            :class="activatedMediaId === item.id ? 'activated-category' : ''"
-            p="y-2 x-4"
-            m="b-1 last:b-0"
-            rounded="$bew-menu-item-radius"
-            cursor="pointer"
-            hover:bg="$bew-fill-2"
-            transition="background-color duration-200, color duration-200, opacity duration-200"
-            @click="changeCategory(item)"
-          >
-            <span
-              :ref="element => setCategoryLabelRef(element, item.id)"
-              class="favorite-category-label"
-              :data-category-id="item.id"
-              :title="item.title"
+      <aside w="140px" h-full overflow="y-auto" flex="shrink-0" p="2">
+        <ul class="bew-menu__list">
+          <li v-for="item in favoriteCategories" :key="item.id">
+            <button
+              type="button"
+              class="bew-menu__item favorite-category-item"
+              :aria-pressed="activatedMediaId === item.id"
+              @click="changeCategory(item)"
             >
               <span
-                class="favorite-category-label__text"
-                :class="{
-                  'is-marquee': activatedMediaId === item.id && !!categoryMarqueeStyles[item.id],
-                }"
-                :style="categoryMarqueeStyles[item.id]"
+                :ref="(element) => setCategoryLabelRef(element, item.id)"
+                class="favorite-category-label"
+                :data-category-id="item.id"
+                :title="item.title"
               >
-                {{ item.title }}
+                <span
+                  class="favorite-category-label__text"
+                  :class="{
+                    'is-marquee': activatedMediaId === item.id && !!categoryMarqueeStyles[item.id],
+                  }"
+                  :style="categoryMarqueeStyles[item.id]"
+                >
+                  {{ item.title }}
+                </span>
               </span>
-            </span>
+            </button>
           </li>
         </ul>
       </aside>
@@ -329,6 +371,7 @@ defineExpose({
       <!-- Favorite videos wrapper -->
       <div
         ref="favoriteVideosWrap"
+        :aria-busy="isLoading"
         flex="~ col gap-2 1"
         overflow="y-auto"
         p="r-3"
@@ -337,9 +380,9 @@ defineExpose({
       >
         <!-- loading -->
         <Loading
-          v-if="isLoading && favoriteResources.length === 0"
-          pos="absolute left-0"
-          bg="$bew-content"
+          v-if="isLoading && (favoriteResources.length === 0 || isReplacingResources)"
+          pos="absolute top-0 left-0"
+          :bg="favoriteResources.length === 0 ? '$bew-content' : undefined"
           z="1"
           w="full"
           h="full"
@@ -350,79 +393,97 @@ defineExpose({
 
         <!-- empty -->
         <Empty
-          v-if="!isLoading && favoriteResources.length === 0"
-          w="full" h="full"
+          v-if="!isLoading && !failedResourcesPage && favoriteResources.length === 0"
+          w="full"
+          h="full"
         />
 
         <!-- favorites -->
-        <TransitionGroup name="list">
+        <TransitionGroup
+          name="list"
+          tag="div"
+          flex="~ col gap-2"
+          :inert="resourceListBlocked || undefined"
+          :aria-hidden="resourcesMediaId !== activatedMediaId || undefined"
+          :class="{ 'favorites-resources-replacing': isReplacingResources }"
+        >
           <ALink
             v-for="item in favoriteResources"
             :key="item.id"
-            :href="isMusic(item) ? `https://www.bilibili.com/audio/au${item.id}` : `//www.bilibili.com/video/${item.bvid}`"
+            :href="
+              isMusic(item)
+                ? `https://www.bilibili.com/audio/au${item.id}`
+                : localizeBilibiliUrl(`//www.bilibili.com/video/${item.bvid}`)
+            "
             type="topBar"
+            block
             hover:bg="$bew-fill-2"
-            m="last:b-4" p="2"
-            class="group bew-content-card"
+            m="last:b-4"
+            p="2"
+            class="group bew-content-card bew-cover-action-focus-host"
             transition="colors"
             duration-200
           >
-            <section flex="~ gap-4" items-start>
-              <div
-                class="bew-top-bar-media-frame bew-top-bar-media-frame--narrow"
-                bg="$bew-skeleton"
-              >
-                <div pos="relative" w-full h-full>
-                  <img
-                    w-full h-full
-                    :src="`${removeHttpFromUrl(item.cover)}@256w_144h_1c`"
-                    :alt="item.title"
-                    object-cover
-                  >
-                  <div
-                    pos="absolute bottom-0 right-0"
-                    bg="black opacity-60"
-                    m="1"
-                    p="x-2 y-1"
-                    text="white xs"
-                    rounded-full
-                  >
-                    {{ calcCurrentTime(item.duration) }}
-                  </div>
-                </div>
-              </div>
-
-              <!-- Description -->
-              <div class="bew-top-bar-media-copy">
-                <h3
-                  :title="item.title"
-                  class="bew-top-bar-media-title"
-                >
-                  {{ item.title }}
-                </h3>
+            <PopMediaCard
+              :title="item.title"
+              :cover="`${removeHttpFromUrl(item.cover)}@256w_144h_1c`"
+              :author-name="item.upper.name"
+              :author-href="`https://space.bilibili.com/${item.upper.mid}`"
+              narrow
+              cover-class="bew-cover-action-host"
+            >
+              <!-- 仅视频稿件(type 2)显示稍后再看；音频/合集不支持 -->
+              <template #coverTopRight>
+                <WatchLaterCoverButton
+                  :target="item.type === 2 ? { aid: item.id, bvid: item.bvid } : undefined"
+                  size="sm"
+                  tooltip-placement="left"
+                />
+              </template>
+              <template #coverOverlay>
                 <div
-                  text="$bew-text-2"
-                  m="t-2"
-                  flex="~"
-                  items-center
+                  pos="absolute bottom-0 right-0"
+                  bg="black opacity-60"
+                  m="1"
+                  p="x-2 y-1"
+                  text="white xs"
+                  rounded-full
                 >
-                  <ALink
-                    :href="`https://space.bilibili.com/${item.upper.mid}`"
-                    type="topBar"
-                    :stop-propagation="true"
-                    class="bew-top-bar-media-author"
-                  >
-                    {{ item.upper.name }}
-                  </ALink>
+                  {{ calcCurrentTime(item.duration) }}
                 </div>
-              </div>
-            </section>
+              </template>
+              <template v-if="isValidUnixTimestamp(item.fav_time)" #meta>
+                <p
+                  class="bew-top-bar-media-meta favorite-pop-meta"
+                  :title="$t('favorites.favorited_on', { date: formatUnixDateTime(item.fav_time) })"
+                >
+                  <time :datetime="new Date(item.fav_time * 1000).toISOString()">
+                    {{ $t('favorites.favorited_on', { date: formatUnixDate(item.fav_time) }) }}
+                  </time>
+                </p>
+              </template>
+            </PopMediaCard>
           </ALink>
         </TransitionGroup>
 
+        <div
+          v-if="!isLoading && failedResourcesPage"
+          role="status"
+          flex="~ col items-center gap-2"
+          p="y-4"
+        >
+          <span>{{ $t('common.load_failed') }}</span>
+          <Button type="secondary" size="small" @click="retryFavoriteResources">
+            {{ $t('common.operation.refresh') }}
+          </Button>
+        </div>
+
         <!-- loading -->
         <Transition name="fade">
-          <Loading v-if="isLoading && favoriteResources.length !== 0 && currentPageNum > 1" m="b-4" />
+          <Loading
+            v-if="isLoading && favoriteResources.length !== 0 && !isReplacingResources"
+            m="b-4"
+          />
         </Transition>
       </div>
     </main>
@@ -430,12 +491,27 @@ defineExpose({
 </template>
 
 <style lang="scss" scoped>
-.activated-category {
-  --uno: "bg-$bew-theme-color text-white";
+.favorites-resources-replacing {
+  opacity: 0.35;
+}
+
+.favorite-category-item {
+  min-height: 36px;
+  padding-inline: var(--bew-space-3);
+}
+
+.favorite-pop-meta {
+  margin-top: var(--bew-space-1);
+  overflow: hidden;
+  color: var(--bew-text-2);
+  font-variant-numeric: tabular-nums;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .favorite-category-label {
   display: block;
+  width: 100%;
   min-width: 0;
   overflow: hidden;
   white-space: nowrap;
@@ -453,7 +529,8 @@ defineExpose({
     max-width: none;
     overflow: visible;
     text-overflow: clip;
-    animation: favorite-category-marquee var(--favorite-category-marquee-duration) linear infinite alternate;
+    animation: favorite-category-marquee var(--favorite-category-marquee-duration) linear infinite
+      alternate;
     will-change: transform;
   }
 }

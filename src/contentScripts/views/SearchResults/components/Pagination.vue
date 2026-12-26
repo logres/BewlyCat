@@ -23,8 +23,7 @@ const pageNumbers = computed(() => {
     for (let i = 1; i <= totalPages; i++) {
       pages.push(i)
     }
-  }
-  else {
+  } else {
     // 始终显示第一页
     pages.push(1)
 
@@ -66,7 +65,13 @@ const pageNumbers = computed(() => {
 })
 
 function handlePageChange(page: number) {
-  if (props.disabled || props.loading || page === props.currentPage || page < 1 || page > props.totalPages)
+  if (
+    props.disabled ||
+    props.loading ||
+    page === props.currentPage ||
+    page < 1 ||
+    page > props.totalPages
+  )
     return
 
   emit('change', page)
@@ -97,9 +102,7 @@ function goToNextPage() {
     </button>
 
     <template v-for="(page, index) in pageNumbers" :key="index">
-      <span v-if="page === 'ellipsis'" class="pagination-ellipsis">
-        ...
-      </span>
+      <span v-if="page === 'ellipsis'" class="pagination-ellipsis"> ... </span>
       <button
         v-else
         class="pagination-btn"
@@ -126,6 +129,7 @@ function goToNextPage() {
 <style scoped lang="scss">
 .pagination {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: center;
   gap: 0.5rem;
@@ -142,7 +146,7 @@ function goToNextPage() {
   justify-content: center;
   border: 1px solid var(--bew-border-color);
   border-radius: var(--bew-interactive-radius);
-  background-color: var(--bew-elevated-1);
+  background-color: var(--bew-elevated);
   color: var(--bew-text-1);
   font-size: var(--bew-font-size-body);
   font-weight: var(--bew-font-weight-medium);
@@ -156,7 +160,7 @@ function goToNextPage() {
     transform 0.3s ease;
 
   &:hover:not(:disabled):not(.active) {
-    background-color: var(--bew-elevated-2);
+    background-color: var(--bew-elevated-hover);
     border-color: var(--bew-theme-color);
   }
 

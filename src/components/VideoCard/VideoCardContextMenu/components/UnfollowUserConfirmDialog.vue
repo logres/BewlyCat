@@ -1,9 +1,10 @@
-<script lang="ts" setup>
+<script setup lang="ts">
 import type { Video } from '~/components/VideoCard/types'
+import WarningNotice from '~/components/WarningNotice.vue'
 
 const props = defineProps<{
   modelValue: boolean
-  video: Video
+  video: Pick<Video, 'author'>
 }>()
 
 const emit = defineEmits<{
@@ -45,9 +46,9 @@ function handleClose() {
       <p text="$bew-text-1">
         {{ $t('video_card.unfollow_user_confirm.message', { name: authorName }) }}
       </p>
-      <p text="$bew-text-3 sm">
+      <WarningNotice>
         {{ $t('video_card.unfollow_user_confirm.warning') }}
-      </p>
+      </WarningNotice>
     </div>
   </Dialog>
 </template>

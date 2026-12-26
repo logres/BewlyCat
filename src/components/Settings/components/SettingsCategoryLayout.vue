@@ -2,6 +2,8 @@
 import type { Component } from 'vue'
 import { useI18n } from 'vue-i18n'
 
+import type { SettingsSecondaryPage } from '../settingsMenuDefinitions'
+import SettingsRelatedLinks from './SettingsRelatedLinks.vue'
 import SettingsSectionHeading from './SettingsSectionHeading.vue'
 
 export interface CategoryPage {
@@ -12,6 +14,7 @@ export interface CategoryPage {
   iconActivated: string
   component: Component
   groupKey?: string
+  related?: SettingsSecondaryPage['related']
   warning?: boolean
   badgeKey?: string
 }
@@ -19,6 +22,12 @@ export interface CategoryPage {
 const props = defineProps<{
   pages: CategoryPage[]
   storageKey: string
+  /** 由父级壳层控制的当前二级页；不传时沿用 sessionStorage 中的选择。 */
+  activePage?: string
+}>()
+
+const emit = defineEmits<{
+  'update:activePage': [value: string]
 }>()
 
 const { t } = useI18n()
@@ -26,17 +35,27 @@ const setBreadcrumb = inject<(detail?: string) => void>('setSettingsBreadcrumb')
 const scrollSettingsContentToTop = inject<() => void>('scrollSettingsContentToTop')
 const savedPage = sessionStorage.getItem(props.storageKey)
 const activePage = ref(
-  props.pages.some(page => page.value === savedPage)
-    ? savedPage!
-    : props.pages[0]?.value ?? '',
+  props.activePage && props.pages.some((page) => page.value === props.activePage)
+    ? props.activePage
+    : props.pages.some((page) => page.value === savedPage)
+      ? savedPage!
+      : (props.pages[0]?.value ?? ''),
 )
 
-const currentPage = computed(() =>
-  props.pages.find(page => page.value === activePage.value) ?? props.pages[0],
+watch(
+  () => props.activePage,
+  (page) => {
+    if (page && page !== activePage.value && props.pages.some((item) => item.value === page))
+      activePage.value = page
+  },
+)
+
+const currentPage = computed(
+  () => props.pages.find((page) => page.value === activePage.value) ?? props.pages[0],
 )
 
 const pageGroups = computed(() => {
-  const groups: Array<{ key: string | null, pages: CategoryPage[] }> = []
+  const groups: Array<{ key: string | null; pages: CategoryPage[] }> = []
 
   for (const page of props.pages) {
     const groupKey = page.groupKey ?? null
@@ -51,12 +70,14 @@ const pageGroups = computed(() => {
   return groups
 })
 
-watch(activePage, page => sessionStorage.setItem(props.storageKey, page))
+watch(activePage, (page) => {
+  sessionStorage.setItem(props.storageKey, page)
+  emit('update:activePage', page)
+})
 watchEffect(() => setBreadcrumb?.(currentPage.value ? t(currentPage.value.titleKey) : undefined))
 
 function selectPage(page: string) {
-  if (page === activePage.value)
-    return
+  if (page === activePage.value) return
 
   scrollSettingsContentToTop?.()
   activePage.value = page
@@ -65,12 +86,10 @@ function selectPage(page: string) {
 function handlePageMouseDown(event: MouseEvent) {
   // Keep keyboard focus, but prevent the browser from scrolling the focused
   // secondary-nav item into view (can nudge the settings panel upward).
-  if (event.button !== 0)
-    return
+  if (event.button !== 0) return
 
   event.preventDefault()
-  if (event.currentTarget instanceof HTMLElement)
-    event.currentTarget.focus({ preventScroll: true })
+  if (event.currentTarget instanceof HTMLElement) event.currentTarget.focus({ preventScroll: true })
 }
 </script>
 
@@ -113,6 +132,7 @@ function handlePageMouseDown(event: MouseEvent) {
         :badge="currentPage.badgeKey ? $t(currentPage.badgeKey) : undefined"
       />
       <Component :is="currentPage.component" :key="currentPage.value" />
+      <SettingsRelatedLinks :items="currentPage?.related?.()" class="mt-$bew-space-6" />
     </section>
   </div>
 </template>
@@ -172,12 +192,18 @@ function handlePageMouseDown(event: MouseEvent) {
     color var(--bew-duration-normal) var(--bew-ease-standard);
 
   &:hover:not(.active) {
-    background: var(--bew-fill-2);
+    background: var(--bew-theme-color-10);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--bew-theme-color-40);
+    outline-offset: -2px;
   }
 
   &.active {
-    color: var(--bew-text-auto);
-    background: var(--bew-theme-color-auto);
+    color: var(--bew-theme-color);
+    background: var(--bew-theme-color-20);
+    font-weight: var(--bew-font-weight-semibold);
   }
 
   > span:last-child {
@@ -187,8 +213,8 @@ function handlePageMouseDown(event: MouseEvent) {
 }
 
 .settings-category-icon {
-  width: 20px;
-  height: 20px;
+  width: var(--bew-icon-size-md);
+  height: var(--bew-icon-size-md);
   flex: 0 0 auto;
   font-size: var(--bew-icon-size-md);
 }

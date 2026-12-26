@@ -1,20 +1,47 @@
 <script setup lang="ts">
-import { onKeyStroke, useEventListener, useIntersectionObserver, useThrottleFn } from '@vueuse/core'
+import {
+  onKeyStroke,
+  useEventListener,
+  useIntersectionObserver,
+  useResizeObserver,
+  useThrottleFn,
+} from '@vueuse/core'
 import type { Ref } from 'vue'
-import { provide, ref, watch } from 'vue'
+import { onScopeDispose, provide, ref, shallowRef, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 
-import Button from '~/components/Button.vue'
+import ConfirmDialogOverlay from '~/components/ConfirmDialogOverlay.vue'
 import Icon from '~/components/Icon.vue'
-import Radio from '~/components/Radio.vue'
 import TopBarModeSwitcher from '~/components/TopBar/components/TopBarModeSwitcher.vue'
-import type { BewlyAppProvider, SettingsNavigationTarget } from '~/composables/useAppProvider'
+import { useAccountSync } from '~/composables/useAccountSync'
+import { useActiveApiErrorSource } from '~/composables/useApiErrorDetails'
+import type {
+  BewlyAppProvider,
+  PageViewOverride,
+  SettingsNavigationTarget,
+} from '~/composables/useAppProvider'
 import { DrawerType, UndoForwardState } from '~/composables/useAppProvider'
-import type { ConfirmDialogOptions, ConfirmDialogToggleField } from '~/composables/useConfirmDialog'
-import { confirmDialogKey } from '~/composables/useConfirmDialog'
+import { useConfirmDialogHost } from '~/composables/useConfirmDialog'
 import { useDark } from '~/composables/useDark'
 import { useLayoutEditMode } from '~/composables/useLayoutEditMode'
-import { BEWLY_MOUNTED, DRAWER_VIDEO_ENTER_PAGE_FULL, DRAWER_VIDEO_EXIT_PAGE_FULL, IFRAME_PAGE_SWITCH_BEWLY, IFRAME_PAGE_SWITCH_BILI, OVERLAY_SCROLL_BAR_SCROLL, OVERLAY_SCROLL_STATE_CHANGE } from '~/constants/globalEvents'
+import {
+  BEWLY_IFRAME_DRAWER_HOST_CLASS,
+  BEWLY_MOUNTED,
+  DRAWER_VIDEO_ENTER_PAGE_FULL,
+  DRAWER_VIDEO_EXIT_PAGE_FULL,
+  IFRAME_PAGE_SWITCH_BEWLY,
+  IFRAME_PAGE_SWITCH_BILI,
+  IFRAME_PHOTO_VIEWER_STATE,
+  IFRAME_SEARCH_NAVIGATION,
+  OVERLAY_SCROLL_BAR_SCROLL,
+  OVERLAY_SCROLL_STATE_CHANGE,
+} from '~/constants/globalEvents'
+import { isOriginalMomentsFeed } from '~/contentScripts/features/originalMomentsFeed'
+import {
+  openSettingsOverlay,
+  settingsOverlayTarget,
+  settingsOverlayVisible,
+} from '~/contentScripts/features/settingsOverlay'
 import { HomeSubPage } from '~/contentScripts/views/Home/types'
 import { AppPage } from '~/enums/appEnums'
 import { settings, settingsReady } from '~/logic'
@@ -22,176 +49,255 @@ import type { DockItem } from '~/stores/mainStore'
 import { useMainStore } from '~/stores/mainStore'
 import { useSettingsStore } from '~/stores/settingsStore'
 import { useTopBarStore } from '~/stores/topBarStore'
-import { setOriginalBilibiliTopBarScrolled } from '~/utils/bilibiliTopBar'
-import { isHomePage, isInIframe, isNotificationPage, isSearchResultsPage, isVideoOrBangumiPage, openLinkToNewTab, queryDomUntilFound, scrollToTop } from '~/utils/main'
+import { isBewlyWidescreenActive } from '~/utils/bewlyWidescreen'
+import { stripBilibiliLocalePathname } from '~/utils/bilibiliLocale'
+import {
+  setOriginalBilibiliTopBarScrolled,
+  shouldShowOriginalBilibiliTopBar,
+} from '~/utils/bilibiliTopBar'
+import { subscribeDocumentScroll } from '~/utils/documentScroll'
+import { findLeafActiveElement } from '~/utils/element'
+import {
+  SELECTION_FALLBACK_CLASS,
+  supportsHighlightInheritance,
+} from '~/utils/highlightInheritance'
+import {
+  isCheesePlaybackPage,
+  isHomePage,
+  isInIframe,
+  isNotificationPage,
+  isPlayerModePage,
+  isProgrammaticScrollActive,
+  isSearchResultsPage,
+  isVideoOrBangumiPage,
+  jumpScrollTo,
+  openLinkToNewTab,
+  queryDomUntilFound,
+  scrollToTop,
+} from '~/utils/main'
 import emitter from '~/utils/mitt'
-import { applyPendingSettingsMigrations, formatSettingsMigrationConfirmMessage, getPendingSettingsMigrationChoices, hasPendingSettingsMigrations } from '~/utils/settingsMigration'
+import {
+  isCommittedHistoryNavigationEvent,
+  navigateToPluginSearchResults,
+} from '~/utils/searchNavigation'
+import {
+  applyPendingSettingsMigrations,
+  formatSettingsMigrationConfirmMessage,
+  getPendingSettingsMigrationChoices,
+  hasPendingSettingsMigrations,
+} from '~/utils/settingsMigration'
 import { isComponentVisible } from '~/utils/topBarBadge'
+import { canOpenInVideoDialog } from '~/utils/videoDialog'
+import { isVideoPageGlassStyleEnabled } from '~/utils/videoPageDesign'
 
 import { setupNecessarySettingsWatchers } from './necessarySettingsWatchers'
 
-// Check if current page is festival page
-function isFestivalPage(): boolean {
-  return /https?:\/\/(?:www\.)?bilibili\.com\/festival\/.*/.test(document.URL)
-}
+const emit = defineEmits<{ homepageReady: [] }>()
 
+function handlePageComponentMounted(page: AppPage) {
+  // Home.vue 内部还有二级异步栏目组件，待当前活跃栏目挂载后再通知首屏就绪。
+  if (page === AppPage.Home) return
+  emit('homepageReady')
+}
 const mainStore = useMainStore()
 const settingsStore = useSettingsStore()
 const topBarStore = useTopBarStore()
+useAccountSync()
 // Layout edit mode is UI-only; persistent choices continue to use `settings`.
 const { isLayoutEditing, exitLayoutEditMode } = useLayoutEditMode()
 const { t } = useI18n()
 
-// Conditionally use dark mode. `useDark()` handles the video-page-only route gate.
-let isDark: Ref<boolean>
-const shouldUseDark = settings.value.adaptToOtherPageStyles || settings.value.videoPageDarkMode
+// Track overlay state on #bewly for shortcut isolation and to raise the fixed
+// homepage viewport host above the teleported native top bar; non-homepage
+// pages leave #bewly without a stacking context so video glass backgrounds stay behind native content.
+// Keep `settings-open` until the modal leave transition finishes so the fading-out
+// overlay does not drop behind the teleported native top bar.
+const settingsOverlayInDom = ref(false)
 
-if (shouldUseDark) {
-  const darkResult = useDark()
-  isDark = darkResult.isDark
+function syncSettingsOpenHostClass(open: boolean) {
+  document.getElementById('bewly')?.classList.toggle('settings-open', open)
 }
-else {
-  isDark = ref(false)
+
+watch(
+  settingsOverlayVisible,
+  (visible) => {
+    if (visible || !settingsOverlayInDom.value) {
+      syncSettingsOpenHostClass(visible)
+    }
+  },
+  { immediate: true },
+)
+
+function handleSettingsOverlayBeforeEnter() {
+  settingsOverlayInDom.value = true
+  syncSettingsOpenHostClass(true)
 }
-const showSettings = ref(false)
-const pendingSettingsNavigation = ref<SettingsNavigationTarget>()
+
+function handleSettingsOverlayAfterLeave() {
+  settingsOverlayInDom.value = false
+  if (!settingsOverlayVisible.value) {
+    syncSettingsOpenHostClass(false)
+  }
+}
+
+onUnmounted(() => {
+  syncSettingsOpenHostClass(false)
+})
+
+// `useDark()` 负责区分「插件 UI 暗色」与「原站宿主文档暗色」；App 始终读取插件自身 UI 的有效明暗状态。
+const currentPageUrl = ref(window.location.href)
+const isCurrentHomePage = computed(() => isHomePage(currentPageUrl.value))
+const isWidescreenActive = ref(isBewlyWidescreenActive())
+function readBrowserFullscreen() {
+  return Boolean(
+    document.fullscreenElement ||
+    (document as Document & { webkitFullscreenElement?: Element | null }).webkitFullscreenElement,
+  )
+}
+const WEB_FULLSCREEN_STATE_SELECTOR = [
+  '[data-screen="web"]',
+  '.bpx-player-ctrl-web.bpx-state-entered',
+  '.bilibili-player-video-web-fullscreen.bpx-state-entered',
+  '.squirtle-video-pagefullscreen.bpx-state-entered',
+  '#player_module.player-fullscreen-fix',
+].join(', ')
+const WEB_FULLSCREEN_TARGET_SELECTOR = [
+  '.bpx-player-container',
+  '.bpx-player-ctrl-web',
+  '.bilibili-player-video-web-fullscreen',
+  '.squirtle-video-pagefullscreen',
+  '#player_module',
+].join(', ')
+function readWebFullscreen() {
+  return Boolean(
+    document.documentElement.classList.contains('fullscreen-fix') ||
+    document.querySelector(WEB_FULLSCREEN_STATE_SELECTOR),
+  )
+}
+const isBrowserFullscreen = ref(readBrowserFullscreen())
+const isWebFullscreen = ref(readWebFullscreen())
+function syncBrowserFullscreen() {
+  isBrowserFullscreen.value = readBrowserFullscreen()
+}
+function syncWebFullscreen() {
+  isWebFullscreen.value = readWebFullscreen()
+}
+useEventListener(document, 'fullscreenchange', syncBrowserFullscreen)
+useEventListener(document, 'webkitfullscreenchange', syncBrowserFullscreen)
+let widescreenStateObserver: MutationObserver | undefined
+let webFullscreenStateObserver: MutationObserver | undefined
+let webFullscreenDiscoveryTimer: ReturnType<typeof setTimeout> | undefined
+function stopWebFullscreenObserver() {
+  webFullscreenStateObserver?.disconnect()
+  webFullscreenStateObserver = undefined
+  if (webFullscreenDiscoveryTimer !== undefined) {
+    clearTimeout(webFullscreenDiscoveryTimer)
+    webFullscreenDiscoveryTimer = undefined
+  }
+}
+function observeWebFullscreenState(attempt = 0) {
+  stopWebFullscreenObserver()
+  syncWebFullscreen()
+  if (!isVideoPageGlassStyleEnabled(currentPageUrl.value)) {
+    isWebFullscreen.value = false
+    return
+  }
+
+  const observer = new MutationObserver(syncWebFullscreen)
+  webFullscreenStateObserver = observer
+  observer.observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ['class'],
+  })
+
+  const targets = document.querySelectorAll(WEB_FULLSCREEN_TARGET_SELECTOR)
+  targets.forEach((target) => {
+    observer.observe(target, {
+      attributes: true,
+      attributeFilter: ['class', 'data-screen'],
+    })
+  })
+
+  if (targets.length === 0 && attempt < 10) {
+    webFullscreenDiscoveryTimer = setTimeout(() => {
+      webFullscreenDiscoveryTimer = undefined
+      observeWebFullscreenState(attempt + 1)
+    }, 500)
+  }
+}
+watch(
+  () => [isVideoPageGlassStyleEnabled(currentPageUrl.value), currentPageUrl.value] as const,
+  () => {
+    observeWebFullscreenState()
+  },
+  { immediate: true },
+)
+onMounted(() => {
+  isWidescreenActive.value = isBewlyWidescreenActive()
+  observeWebFullscreenState()
+  if (!document.body) return
+  widescreenStateObserver = new MutationObserver(() => {
+    isWidescreenActive.value = isBewlyWidescreenActive()
+  })
+  widescreenStateObserver.observe(document.body, {
+    attributes: true,
+    attributeFilter: ['class'],
+  })
+})
+onUnmounted(() => {
+  widescreenStateObserver?.disconnect()
+  widescreenStateObserver = undefined
+  stopWebFullscreenObserver()
+})
+const { isDark } = useDark()
 const searchFocusOverlayActive = ref(false)
 const pageWallpaperReady = ref(false)
-const useBlendedPageControls = computed(() => settings.value.enableFrostedGlass
-  && settings.value.frostedGlassBlurIntensity > 0
-  && (pageWallpaperReady.value || (settings.value.useLinearGradientThemeColorBackground && isDark.value)))
+const pageWallpaperFailed = ref(false)
+const homeSearchWallpaperFailed = ref(false)
+const useBlendedPageControls = computed(
+  () =>
+    settings.value.enableFrostedGlass &&
+    settings.value.frostedGlassBlurIntensity > 0 &&
+    settings.value.enableBackground &&
+    (pageWallpaperReady.value ||
+      (settings.value.useLinearGradientThemeColorBackground && isDark.value)),
+)
 
-function openSettings(target?: SettingsNavigationTarget) {
-  pendingSettingsNavigation.value = target
-  showSettings.value = true
-}
+// Registered before the layout-edit Escape handler: an open dialog consumes Escape first.
+const { activeConfirmDialog, showConfirmDialog, finishConfirmDialog } = useConfirmDialogHost()
 
-// The top-bar switcher is teleported to document.body, outside this Shadow DOM.
-// Raise the host while settings are open so the modal can stay above that layer.
-watch(showSettings, (visible) => {
-  document.getElementById('bewly')?.classList.toggle('settings-open', visible)
-}, { immediate: true })
-
-interface ConfirmDialogRequest {
-  id: number
-  message: string
-  title?: string
-  confirmLabel?: string
-  toggleFields?: ConfirmDialogToggleField[]
-  resolve: (confirmed: boolean) => void
-  settled: boolean
-}
-
-/**
- * Lightweight confirm host (no Dialog / Transition / Teleport).
- * Resolving the promise often mutates large page lists (favorites, history…);
- * doing that in the same tick as a Transition/Teleport teardown races Vue's
- * patcher and throws insertBefore NotFoundError under <App>.
- */
-const activeConfirmDialog = ref<ConfirmDialogRequest>()
-const confirmDialogQueue: ConfirmDialogRequest[] = []
-let confirmDialogBusy = false
-let confirmDialogIdSeq = 0
-
-function showNextConfirmDialog() {
-  activeConfirmDialog.value = confirmDialogQueue.shift()
-}
-
-const confirmDialogPanelStyle = computed(() => {
-  const frostedGlass = settings.value.enableFrostedGlass
-  return {
-    backdropFilter: frostedGlass ? 'var(--bew-filter-glass-2)' : 'none',
-    WebkitBackdropFilter: frostedGlass ? 'var(--bew-filter-glass-2)' : 'none',
-    backgroundColor: frostedGlass ? 'var(--bew-elevated-alt)' : 'var(--bew-elevated-alt-solid)',
-  }
-})
-
-function showConfirmDialog(message: string, options: ConfirmDialogOptions = {}): Promise<boolean> {
-  return new Promise((resolve) => {
-    const request: ConfirmDialogRequest = {
-      id: ++confirmDialogIdSeq,
-      message,
-      title: options.title,
-      confirmLabel: options.confirmLabel,
-      toggleFields: options.toggleFields,
-      resolve,
-      settled: false,
-    }
-
-    if (activeConfirmDialog.value || confirmDialogBusy)
-      confirmDialogQueue.push(request)
-    else
-      activeConfirmDialog.value = request
-  })
-}
-
-function finishConfirmDialog(confirmed: boolean) {
-  const request = activeConfirmDialog.value
-  if (!request || request.settled)
-    return
-
-  request.settled = true
-  confirmDialogBusy = true
-  // Unmount the overlay first; only then resolve so callers' DOM updates
-  // (e.g. splicing favorite cards) never interleave with this node removal.
-  activeConfirmDialog.value = undefined
-
-  nextTick(() => {
-    request.resolve(confirmed)
-    confirmDialogBusy = false
-    showNextConfirmDialog()
-  })
-}
-
-onKeyStroke('Escape', (e: KeyboardEvent) => {
-  if (!activeConfirmDialog.value && !isLayoutEditing.value)
-    return
-  e.preventDefault()
-  e.stopPropagation()
-  e.stopImmediatePropagation()
-  if (activeConfirmDialog.value)
-    finishConfirmDialog(false)
-  else
+onKeyStroke(
+  'Escape',
+  (e: KeyboardEvent) => {
+    // 点击遮罩后焦点可能落在 body，仍由原生 dialog 处理 Escape。
+    if (!isLayoutEditing.value || arrangingMoments.value) return
+    if (momentsEditSettingsOpen.value) return
+    e.preventDefault()
+    e.stopPropagation()
+    e.stopImmediatePropagation()
     exitLayoutEditMode()
-}, { dedupe: true })
-
-onKeyStroke('Enter', (e: KeyboardEvent) => {
-  if (!activeConfirmDialog.value)
-    return
-  const target = e.target as HTMLElement | null
-  if (target?.closest('.bew-confirm-dialog__field'))
-    return
-  e.preventDefault()
-  e.stopPropagation()
-  finishConfirmDialog(true)
-}, { dedupe: true })
-
-provide(confirmDialogKey, {
-  confirm: showConfirmDialog,
-})
+  },
+  { dedupe: true },
+)
 
 const SETTINGS_MIGRATION_PROMPT_DISMISSED_KEY = 'bewlycat-settings-migration-prompt-dismissed'
 
 async function promptSettingsMigrationIfNeeded() {
-  if (isInIframe())
-    return
-  if (sessionStorage.getItem(SETTINGS_MIGRATION_PROMPT_DISMISSED_KEY))
-    return
+  if (isInIframe()) return
+  if (sessionStorage.getItem(SETTINGS_MIGRATION_PROMPT_DISMISSED_KEY)) return
 
   await settingsReady
   const record = settings.value as unknown as Record<string, unknown>
-  if (!hasPendingSettingsMigrations(record))
-    return
+  if (!hasPendingSettingsMigrations(record)) return
 
   const message = formatSettingsMigrationConfirmMessage(
     record,
     t,
     'settings.maintenance.migrate_legacy_settings_confirm',
   )
-  if (!message)
-    return
+  if (!message) return
 
-  const toggleFields = getPendingSettingsMigrationChoices(record).map(choice => ({
+  const toggleFields = getPendingSettingsMigrationChoices(record).map((choice) => ({
     id: choice.id,
     label: String(t(choice.titleKey)),
     value: choice.value,
@@ -208,122 +314,193 @@ async function promptSettingsMigrationIfNeeded() {
     return
   }
 
-  applyPendingSettingsMigrations(record, Object.fromEntries(
-    toggleFields.map(field => [field.id, field.value]),
-  ))
+  applyPendingSettingsMigrations(
+    record,
+    Object.fromEntries(toggleFields.map((field) => [field.id, field.value])),
+  )
 }
 
 // Get the 'page' query parameter from the URL
 function getPageParam(): AppPage | null {
   const urlParams = new URLSearchParams(window.location.search)
   const result = urlParams.get('page') as AppPage | null
-  if (result && Object.values(AppPage).includes(result))
-    return result
+  if (result && Object.values(AppPage).includes(result)) return result
   return null
 }
 
-const activatedPage = ref<AppPage>(getPageParam() || (settings.value.dockItemsConfig.find(e => e.visible === true)?.page || AppPage.Home))
+function getPageViewOverrideParam(url = new URL(window.location.href)): PageViewOverride {
+  return url.searchParams.get('view') === 'bewly' ? 'bewly' : null
+}
+
+function getDefaultAppPage(): AppPage {
+  return settings.value.dockItemsConfig.find((e) => e.visible === true)?.page || AppPage.Home
+}
+
+const activatedPage = ref<AppPage>(getPageParam() || getDefaultAppPage())
+const pageViewOverride = ref<PageViewOverride>(getPageViewOverrideParam())
+const isCurrentPageUsingOriginalBiliPage = computed((): boolean => {
+  if (!isCurrentHomePage.value || isInIframe() || settings.value.useOriginalBilibiliHomepage)
+    return false
+
+  if (activatedPage.value === AppPage.SearchResults) return false
+
+  const dockItem = mainStore.getDockItemByPage(activatedPage.value)
+  if (!dockItem) return false
+  if (!dockItem.hasBewlyPage) return true
+
+  // 顶栏强制以 Bewly 视图打开当前页时，忽略对应 Dock 项的原版页面配置。
+  if (pageViewOverride.value === 'bewly') return false
+
+  const currentDockItemConfig = settings.value.dockItemsConfig.find(
+    (e) => e.page === activatedPage.value,
+  )
+  return currentDockItemConfig?.useOriginalBiliPage ?? dockItem.useOriginalBiliPage
+})
 const pageControlWallpaperMask = computed(() => {
-  if (!pageWallpaperReady.value)
-    return '0%'
-  const separateSearchWallpaper = activatedPage.value === AppPage.Search && settings.value.individuallySetSearchPageWallpaper
-  const enabled = separateSearchWallpaper ? settings.value.searchPageEnableWallpaperMasking : settings.value.enableWallpaperMasking
-  const opacity = separateSearchWallpaper ? settings.value.searchPageWallpaperMaskOpacity : settings.value.wallpaperMaskOpacity
+  if (!pageWallpaperReady.value) return '0%'
+  const separateSearchWallpaper =
+    activatedPage.value === AppPage.Search && settings.value.individuallySetSearchPageWallpaper
+  const enabled = separateSearchWallpaper
+    ? settings.value.searchPageEnableWallpaperMasking
+    : settings.value.enableWallpaperMasking
+  const opacity = separateSearchWallpaper
+    ? settings.value.searchPageWallpaperMaskOpacity
+    : settings.value.wallpaperMaskOpacity
   return `${enabled && Number.isFinite(opacity) ? Math.min(100, Math.max(0, opacity)) : 0}%`
 })
 
 // 清理搜索相关的URL参数（仅在首页生效）
 function clearSearchParamsFromUrl() {
-  // 只在首页清理搜索参数，避免影响其他B站页面（如搜索结果页）
-  if (!isHomePage() || isSearchResultsPage()) {
+  // 只在首页清理搜索参数，避免影响搜索结果页等其他B站页面
+  if (!isHomePage() || activatedPage.value === AppPage.SearchResults || isSearchResultsPage()) {
     return
   }
 
-  const urlParams = new URLSearchParams(window.location.search)
-  const hasSearchParams = urlParams.has('keyword')
-    || urlParams.has('category')
-    || urlParams.has('user_order')
-    || urlParams.has('user_type')
-    || urlParams.has('search_type')
-    || urlParams.has('live_room_order')
-    || urlParams.has('live_user_order')
-    || urlParams.has('pn')
+  const url = new URL(window.location.href)
+  const searchParamKeys = [
+    'keyword',
+    'category',
+    'user_order',
+    'user_type',
+    'search_type',
+    'live_room_order',
+    'live_user_order',
+    'pn',
+  ] as const
+
+  let hasSearchParams = false
+  for (const key of searchParamKeys) {
+    if (url.searchParams.has(key)) {
+      url.searchParams.delete(key)
+      hasSearchParams = true
+    }
+  }
 
   if (hasSearchParams) {
-    urlParams.delete('keyword')
-    urlParams.delete('category')
-    urlParams.delete('user_order')
-    urlParams.delete('user_type')
-    urlParams.delete('search_type')
-    urlParams.delete('live_room_order')
-    urlParams.delete('live_user_order')
-    urlParams.delete('pn')
     // 注意：不要删除 'page' 参数，它用于 dock 的页面切换
-    const newUrl = `${window.location.pathname}?${urlParams.toString()}`
-    window.history.replaceState({}, '', newUrl)
+    window.history.replaceState(window.history.state, '', url.href)
   }
 }
 
 // 页面加载时，如果不是Search或SearchResults页面且在首页则清理搜索参数
-if (activatedPage.value !== AppPage.Search && activatedPage.value !== AppPage.SearchResults && isHomePage() && !isSearchResultsPage()) {
+if (
+  activatedPage.value !== AppPage.Search &&
+  activatedPage.value !== AppPage.SearchResults &&
+  isHomePage() &&
+  !isSearchResultsPage()
+) {
   clearSearchParamsFromUrl()
   topBarStore.searchKeyword = ''
 }
 
-function isFreshHomeTabConfig(tabConfig: { page: HomeSubPage, visible: boolean }[]): boolean {
-  return tabConfig.length === mainStore.homeTabs.length
-    && tabConfig.every(tab => mainStore.homeTabs.some(defaultTab => defaultTab.page === tab.page))
+function isFreshHomeTabConfig(tabConfig: { page: HomeSubPage; visible: boolean }[]): boolean {
+  return (
+    tabConfig.length === mainStore.homeTabs.length &&
+    tabConfig.every((tab) => mainStore.homeTabs.some((defaultTab) => defaultTab.page === tab.page))
+  )
 }
 
-function getDefaultHomeSubPage(tabConfig: { page: HomeSubPage, visible: boolean }[]): HomeSubPage {
+function getDefaultHomeSubPage(tabConfig: { page: HomeSubPage; visible: boolean }[]): HomeSubPage {
   if (isFreshHomeTabConfig(tabConfig))
-    return tabConfig.find(tab => tab.visible)?.page ?? HomeSubPage.ForYou
+    return tabConfig.find((tab) => tab.visible)?.page ?? HomeSubPage.ForYou
 
   return HomeSubPage.ForYou
 }
 
 function getHomeTabParam(url = new URL(window.location.href)): HomeSubPage | null {
   const tab = url.searchParams.get('tab') as HomeSubPage | null
-  return isHomePage(url.href) && url.searchParams.get('page') === AppPage.Home
-    && tab && Object.values(HomeSubPage).includes(tab)
+  return isHomePage(url.href) &&
+    url.searchParams.get('page') === AppPage.Home &&
+    tab &&
+    Object.values(HomeSubPage).includes(tab)
     ? tab
     : null
 }
 
 // URL 中的显式 tab 优先于设置中的默认首页标签。
 const initialHomeTab = getHomeTabParam()
-const homeActivatedPage = ref<HomeSubPage>(initialHomeTab ?? getDefaultHomeSubPage(settings.value.homePageTabVisibilityList))
+const homeActivatedPage = ref<HomeSubPage>(
+  initialHomeTab ?? getDefaultHomeSubPage(settings.value.homePageTabVisibilityList),
+)
 const homeActivatedPageTouched = ref<boolean>(initialHomeTab !== null)
 const isHomeTabSwitching = ref<boolean>(false)
 
-function syncNavigationFromUrl() {
-  // 注入层的 pushstate 事件在原生方法执行前派发，延后读取最终地址。
-  queueMicrotask(() => {
-    const page = getPageParam()
-    if (page)
-      activatedPage.value = page
-    if (page === AppPage.Home) {
-      const tab = getHomeTabParam()
-      homeActivatedPage.value = tab ?? getDefaultHomeSubPage(settings.value.homePageTabVisibilityList)
-      homeActivatedPageTouched.value = tab !== null
-    }
-  })
+function applyNavigationFromUrl() {
+  // 抽屉打开期间会临时改写地址栏，宿主文档本身并未跳转，避免将首页误判为视频页。
+  if (document.documentElement.classList.contains(BEWLY_IFRAME_DRAWER_HOST_CLASS)) return
+  currentPageUrl.value = window.location.href
+  if (!isCurrentHomePage.value) return
+  const page = getPageParam()
+  const resolvedPage = page ?? getDefaultAppPage()
+  activatedPage.value = resolvedPage
+  pageViewOverride.value = getPageViewOverrideParam()
+  if (resolvedPage === AppPage.Home) {
+    const tab = getHomeTabParam()
+    homeActivatedPage.value = tab ?? getDefaultHomeSubPage(settings.value.homePageTabVisibilityList)
+    homeActivatedPageTouched.value = tab !== null
+  }
+  if (resolvedPage !== AppPage.Search && resolvedPage !== AppPage.SearchResults) {
+    topBarStore.searchKeyword = ''
+  }
+}
+
+function syncNavigationFromUrl(event?: Event) {
+  // popstate / hashchange 与插件已提交的 pushState 均在地址更新后派发，同步更新页面状态，
+  // 避免微任务窗口内 syncNavigationUrl 按旧 activatedPage 删掉 ?page=SearchResults。
+  // 注入层的 pushstate / replacestate 事件在原生方法执行前派发，延后读取最终地址。
+  if (
+    !event ||
+    event.type === 'popstate' ||
+    event.type === 'hashchange' ||
+    isCommittedHistoryNavigationEvent(event)
+  ) {
+    applyNavigationFromUrl()
+    return
+  }
+  queueMicrotask(applyNavigationFromUrl)
 }
 useEventListener(window, 'pushstate', syncNavigationFromUrl)
+useEventListener(window, 'replacestate', syncNavigationFromUrl)
 useEventListener(window, 'popstate', syncNavigationFromUrl)
+useEventListener(window, 'hashchange', syncNavigationFromUrl)
 
 watch(
   () => settings.value.homePageTabVisibilityList,
   (tabConfig) => {
-    if (homeActivatedPageTouched.value)
-      return
+    if (homeActivatedPageTouched.value) return
 
     const defaultHomeSubPage = getDefaultHomeSubPage(tabConfig)
-    if (homeActivatedPage.value !== defaultHomeSubPage)
-      homeActivatedPage.value = defaultHomeSubPage
+    if (homeActivatedPage.value !== defaultHomeSubPage) homeActivatedPage.value = defaultHomeSubPage
   },
   { deep: true, immediate: true },
 )
+const ApiErrorDetailsDialog = defineAsyncComponent(
+  () => import('~/components/ApiErrorDetailsDialog.vue'),
+)
+const SettingsOverlay = defineAsyncComponent(
+  () => import('~/components/Settings/SettingsOverlay.vue'),
+)
+const MomentsLayoutEditor = defineAsyncComponent(() => import('./Moments/MomentsLayoutEditor.vue'))
 const pages = {
   [AppPage.Home]: defineAsyncComponent(() => import('./Home/Home.vue')),
   [AppPage.Search]: defineAsyncComponent(() => import('./Search/Search.vue')),
@@ -331,9 +508,10 @@ const pages = {
   [AppPage.Anime]: defineAsyncComponent(() => import('./Anime/Anime.vue')),
   [AppPage.History]: defineAsyncComponent(() => import('./History/History.vue')),
   [AppPage.WatchLater]: defineAsyncComponent(() => import('./WatchLater/WatchLater.vue')),
-  [AppPage.Favorites]: defineAsyncComponent(() => import('./Favorites/Favorites.vue')),
+  [AppPage.Favorites]: defineAsyncComponent(() => import('./Favorites/FavoritesPage.vue')),
   [AppPage.Moments]: defineAsyncComponent(() => import('./Moments/Moments.vue')),
 }
+const activeApiErrorSource = useActiveApiErrorSource()
 const mainAppRef = ref<HTMLElement>() as Ref<HTMLElement>
 
 interface LayoutEditTargetProxy extends SettingsNavigationTarget {
@@ -372,19 +550,29 @@ function clearExposedLayoutEditElements() {
 }
 
 function isLayoutEditCandidateVisible(element: HTMLElement) {
-  if (!element.isConnected || !element.getClientRects().length)
-    return false
+  if (!element.isConnected || !element.getClientRects().length) return false
 
   const rect = element.getBoundingClientRect()
-  if (rect.width < 4 || rect.height < 4 || rect.bottom <= 0 || rect.right <= 0 || rect.top >= window.innerHeight || rect.left >= window.innerWidth)
+  if (
+    rect.width < 4 ||
+    rect.height < 4 ||
+    rect.bottom <= 0 ||
+    rect.right <= 0 ||
+    rect.top >= window.innerHeight ||
+    rect.left >= window.innerWidth
+  )
     return false
 
   const style = window.getComputedStyle(element)
-  return style.display !== 'none' && style.visibility !== 'hidden' && Number.parseFloat(style.opacity || '1') > 0
+  return (
+    style.display !== 'none' &&
+    style.visibility !== 'hidden' &&
+    Number.parseFloat(style.opacity || '1') > 0
+  )
 }
 
 function isOriginalMomentsFeedPage() {
-  return window.location.hostname === 't.bilibili.com' && /^\/?$/.test(window.location.pathname)
+  return isOriginalMomentsFeed()
 }
 
 function refreshLayoutEditTargets() {
@@ -402,18 +590,17 @@ function refreshLayoutEditTargets() {
   const nextTargets: LayoutEditTargetProxy[] = []
   const appendTarget = (element: HTMLElement, descriptor?: LayoutEditTargetDescriptor) => {
     const key = descriptor?.key ?? element.dataset.layoutEditTarget
-    const menu = descriptor?.menu
-      ?? element.dataset.layoutSettingsMenu as SettingsNavigationTarget['menu'] | undefined
-    if (!key || !menu || seenKeys.has(key) || !isLayoutEditCandidateVisible(element))
-      return
+    const menu =
+      descriptor?.menu ??
+      (element.dataset.layoutSettingsMenu as SettingsNavigationTarget['menu'] | undefined)
+    if (!key || !menu || seenKeys.has(key) || !isLayoutEditCandidateVisible(element)) return
 
     const rect = element.getBoundingClientRect()
     const left = Math.max(0, rect.left)
     const top = Math.max(0, rect.top)
     const right = Math.min(window.innerWidth, rect.right)
     const bottom = Math.min(window.innerHeight, rect.bottom)
-    if (right <= left || bottom <= top)
-      return
+    if (right <= left || bottom <= top) return
 
     seenKeys.add(key)
     element.classList.add('layout-edit-target--active')
@@ -434,22 +621,25 @@ function refreshLayoutEditTargets() {
 
   mainAppRef.value
     .querySelectorAll<HTMLElement>('[data-layout-edit-target]')
-    .forEach(element => appendTarget(element))
+    .forEach((element) => appendTarget(element))
 
   const momentsGrid = mainAppRef.value.querySelector<HTMLElement>('.moments-grid')
   const videoCardGrid = mainAppRef.value.querySelector<HTMLElement>('.video-card-grid-container')
-  layoutEditGridKind.value = momentsGrid && isLayoutEditCandidateVisible(momentsGrid)
-    ? 'moments'
-    : videoCardGrid && isLayoutEditCandidateVisible(videoCardGrid)
-      ? 'video-card'
-      : undefined
+  layoutEditGridKind.value =
+    momentsGrid && isLayoutEditCandidateVisible(momentsGrid)
+      ? 'moments'
+      : videoCardGrid && isLayoutEditCandidateVisible(videoCardGrid)
+        ? 'video-card'
+        : undefined
 
   if (isVideoOrBangumiPage()) {
-    const player = document.querySelector<HTMLElement>('.bpx-player-container, #bilibili-player, .bilibili-player, .squirtle-video-wrap')
+    const player = document.querySelector<HTMLElement>(
+      '.bpx-player-container, #bilibili-player, .bilibili-player, .squirtle-video-wrap',
+    )
     if (player) {
       appendTarget(player, {
         key: 'video-page-player',
-        menu: 'Bilibili',
+        menu: 'Playback',
         secondaryPage: 'player',
         targetTitleKey: 'settings.group_player_display_mode',
       })
@@ -460,10 +650,35 @@ function refreshLayoutEditTargets() {
       appendTarget(watchLaterButton, {
         key: 'video-page-watch-later',
         menu: 'Bilibili',
-        secondaryPage: 'player',
+        secondaryPage: 'favorite-organizer',
         targetTitleKey: 'settings.external_watch_later_button',
       })
     }
+  }
+
+  // 原站新版评论内部使用 Shadow DOM；只对外层评论区提供一个整体入口。
+  const commentRegion = Array.from(
+    document.querySelectorAll<HTMLElement>(
+      'bili-comments, #commentapp, #comment-module, #comment-body, .commentapp, .comment-container, .bili-comment-container, .bb-comment',
+    ),
+  ).find(isLayoutEditCandidateVisible)
+  if (commentRegion) {
+    // 评论增强关闭时评论设置页被隐藏，改为定位到常规设置中的评论模块开关。
+    appendTarget(
+      commentRegion,
+      settings.value.enableCommentEnhancements
+        ? {
+            key: 'page-comments',
+            menu: 'Bilibili',
+            secondaryPage: 'comments',
+            targetTitleKey: 'settings.group_comments',
+          }
+        : {
+            key: 'page-comments',
+            menu: 'General',
+            targetTitleKey: 'settings.module_comments',
+          },
+    )
   }
 
   if (isOriginalMomentsFeedPage()) {
@@ -522,14 +737,12 @@ function refreshLayoutEditTargets() {
     ]
 
     originalMomentTargets.forEach((target) => {
-      if (!target.enabled)
-        return
+      if (!target.enabled) return
 
       const element = target.selectors
-        .map(selector => document.querySelector<HTMLElement>(selector))
-        .find(candidate => candidate && isLayoutEditCandidateVisible(candidate))
-      if (!element)
-        return
+        .map((selector) => document.querySelector<HTMLElement>(selector))
+        .find((candidate) => candidate && isLayoutEditCandidateVisible(candidate))
+      if (!element) return
 
       appendTarget(element, {
         key: target.key,
@@ -541,20 +754,18 @@ function refreshLayoutEditTargets() {
   }
 
   layoutEditTargets.value = nextTargets
-  layoutEditDockVisible.value = nextTargets.some(target => target.key === 'dock-component')
+  layoutEditDockVisible.value = nextTargets.some((target) => target.key === 'dock-component')
 }
 
 function scheduleLayoutEditTargetsRefresh() {
-  if (layoutEditTargetFrame !== undefined)
-    return
+  if (!isLayoutEditing.value || layoutEditTargetFrame !== undefined) return
   layoutEditTargetFrame = window.requestAnimationFrame(refreshLayoutEditTargets)
 }
 
 function stopLayoutEditTargetObserver() {
   layoutEditTargetObserver?.disconnect()
   layoutEditTargetObserver = undefined
-  if (layoutEditTargetFrame !== undefined)
-    window.cancelAnimationFrame(layoutEditTargetFrame)
+  if (layoutEditTargetFrame !== undefined) window.cancelAnimationFrame(layoutEditTargetFrame)
   layoutEditTargetFrame = undefined
   clearExposedLayoutEditElements()
   layoutEditTargets.value = []
@@ -565,8 +776,7 @@ function stopLayoutEditTargetObserver() {
 function startLayoutEditTargetObserver() {
   stopLayoutEditTargetObserver()
   nextTick(() => {
-    if (!isLayoutEditing.value || !mainAppRef.value)
-      return
+    if (!isLayoutEditing.value || !mainAppRef.value) return
 
     refreshLayoutEditTargets()
     layoutEditTargetObserver = new MutationObserver(scheduleLayoutEditTargetsRefresh)
@@ -577,28 +787,34 @@ function startLayoutEditTargetObserver() {
 
 function isLayoutEditControlEvent(event: Event) {
   return event.composedPath().some((target) => {
-    return target instanceof HTMLElement
-      && (target.hasAttribute('data-layout-edit-control') || target.classList.contains('bew-confirm-dialog'))
+    return (
+      target instanceof HTMLElement &&
+      (target.hasAttribute('data-layout-edit-control') ||
+        target.classList.contains('bew-confirm-dialog'))
+    )
   })
 }
 
 function getDirectLayoutEditTarget(event: Event) {
   return event.composedPath().find((target): target is HTMLElement => {
-    return target instanceof HTMLElement
-      && target.hasAttribute('data-layout-edit-target')
-      && target.hasAttribute('data-layout-edit-direct')
+    return (
+      target instanceof HTMLElement &&
+      target.hasAttribute('data-layout-edit-target') &&
+      target.hasAttribute('data-layout-edit-direct')
+    )
   })
 }
 
 function blockOriginalLayoutInteraction(event: Event) {
-  if (!isLayoutEditing.value || isLayoutEditControlEvent(event))
-    return
+  if (!isLayoutEditing.value || isLayoutEditControlEvent(event)) return
 
   const directTarget = getDirectLayoutEditTarget(event)
   if (event.type === 'click' && directTarget) {
-    const menu = directTarget.dataset.layoutSettingsMenu as SettingsNavigationTarget['menu'] | undefined
+    const menu = directTarget.dataset.layoutSettingsMenu as
+      | SettingsNavigationTarget['menu']
+      | undefined
     if (menu) {
-      openSettings({
+      openSettingsOverlay({
         menu,
         secondaryPage: directTarget.dataset.layoutSettingsPage,
         targetTitleKey: directTarget.dataset.layoutSettingsTitleKey,
@@ -606,14 +822,13 @@ function blockOriginalLayoutInteraction(event: Event) {
     }
   }
 
-  if (event.cancelable)
-    event.preventDefault()
+  if (event.cancelable) event.preventDefault()
   event.stopPropagation()
   event.stopImmediatePropagation()
 }
 
 function openLayoutTargetSettings(target: LayoutEditTargetProxy) {
-  openSettings({
+  openSettingsOverlay({
     menu: target.menu,
     secondaryPage: target.secondaryPage,
     targetTitleKey: target.targetTitleKey,
@@ -621,20 +836,15 @@ function openLayoutTargetSettings(target: LayoutEditTargetProxy) {
 }
 
 const layoutEditDockPage = computed(() => {
-  if (!isHomePage() || activatedPage.value === AppPage.SearchResults)
-    return undefined
+  if (!isHomePage() || activatedPage.value === AppPage.SearchResults) return undefined
   return mainStore.getDockItemByPage(activatedPage.value)
-})
-
-const layoutEditDockPageConfig = computed(() => {
-  return settings.value.dockItemsConfig.find(item => item.page === layoutEditDockPage.value?.page)
 })
 
 const showLayoutEditPageModeAction = computed(() => {
   return Boolean(
-    isLayoutEditing.value
-    && !settings.value.useOriginalBilibiliHomepage
-    && layoutEditDockPage.value?.hasBewlyPage,
+    isLayoutEditing.value &&
+    !settings.value.useOriginalBilibiliHomepage &&
+    layoutEditDockPage.value?.hasBewlyPage,
   )
 })
 
@@ -643,24 +853,19 @@ const showLayoutEditSearchResultsAction = computed(() => {
 })
 
 const layoutEditGridActionKind = computed<'video-card' | 'moments' | undefined>(() => {
-  if (!isLayoutEditing.value || settings.value.useOriginalBilibiliHomepage)
-    return undefined
+  if (!isLayoutEditing.value || settings.value.useOriginalBilibiliHomepage) return undefined
 
-  if (activatedPage.value === AppPage.SearchResults)
-    return 'video-card'
+  if (activatedPage.value === AppPage.SearchResults) return 'video-card'
 
-  const showingPluginDockPage = !layoutEditDockPageConfig.value?.useOriginalBiliPage
-  if (showingPluginDockPage && activatedPage.value === AppPage.Home)
-    return 'video-card'
-  if (showingPluginDockPage && activatedPage.value === AppPage.Moments)
-    return 'moments'
+  const showingPluginDockPage = !isCurrentPageUsingOriginalBiliPage.value
+  if (showingPluginDockPage && activatedPage.value === AppPage.Home) return 'video-card'
+  if (showingPluginDockPage && activatedPage.value === AppPage.Moments) return 'moments'
 
   return layoutEditGridKind.value
 })
 
 const layoutEditContextActions = computed<LayoutEditQuickSettingsAction[]>(() => {
-  if (!isLayoutEditing.value)
-    return []
+  if (!isLayoutEditing.value) return []
 
   if (isVideoOrBangumiPage()) {
     return [
@@ -668,7 +873,7 @@ const layoutEditContextActions = computed<LayoutEditQuickSettingsAction[]>(() =>
         key: 'video-default-player-mode',
         labelKey: 'layout_editor.video_default_player_mode',
         icon: 'mingcute:play-circle-line',
-        menu: 'Bilibili',
+        menu: 'Playback',
         secondaryPage: 'player',
         targetTitleKey: 'settings.video_default_player_mode',
       },
@@ -676,7 +881,7 @@ const layoutEditContextActions = computed<LayoutEditQuickSettingsAction[]>(() =>
         key: 'video-auto-play',
         labelKey: 'layout_editor.video_auto_play',
         icon: 'mingcute:list-check-3-line',
-        menu: 'Bilibili',
+        menu: 'Playback',
         secondaryPage: 'auto-play',
         targetTitleKey: 'settings.group_playback_end_behavior',
       },
@@ -685,24 +890,31 @@ const layoutEditContextActions = computed<LayoutEditQuickSettingsAction[]>(() =>
         labelKey: 'layout_editor.video_external_watch_later',
         icon: 'mingcute:carplay-line',
         menu: 'Bilibili',
-        secondaryPage: 'player',
+        secondaryPage: 'favorite-organizer',
         targetTitleKey: 'settings.external_watch_later_button',
       },
-      {
-        key: 'video-sidebar-position',
-        labelKey: 'layout_editor.video_sidebar_position',
-        icon: 'mingcute:navigation-line',
-        menu: 'BewlyComponents',
-        secondaryPage: 'dock',
-        targetTitleKey: 'settings.sidebar_position',
-      },
+      ...(settings.value.enableDock &&
+      settings.value.enableSideBar &&
+      !settings.value.useOriginalBilibiliHomepage &&
+      !settings.value.alwaysUseDock
+        ? [
+            {
+              key: 'video-sidebar-position',
+              labelKey: 'layout_editor.video_sidebar_position',
+              icon: 'mingcute:navigation-line',
+              menu: 'BewlyComponents' as const,
+              secondaryPage: 'dock',
+              targetTitleKey: 'settings.sidebar_position',
+            },
+          ]
+        : []),
       {
         key: 'video-topbar-auto-hide',
         labelKey: 'layout_editor.video_topbar_auto_hide',
         icon: 'mingcute:settings-3-line',
         menu: 'BewlyComponents',
         secondaryPage: 'topbar',
-        targetTitleKey: 'settings.auto_hide_top_bar',
+        targetTitleKey: 'settings.video_page_top_bar_config',
       },
     ]
   }
@@ -716,8 +928,7 @@ const layoutEditContextActions = computed<LayoutEditQuickSettingsAction[]>(() =>
       icon: string,
       targetTitleKey: string,
     ) => {
-      if (visible)
-        return
+      if (visible) return
       actions.push({
         key,
         labelKey,
@@ -766,7 +977,7 @@ const layoutEditContextActions = computed<LayoutEditQuickSettingsAction[]>(() =>
     return actions
   }
 
-  if (activatedPage.value === AppPage.Moments && !layoutEditDockPageConfig.value?.useOriginalBiliPage) {
+  if (activatedPage.value === AppPage.Moments && !isCurrentPageUsingOriginalBiliPage.value) {
     return [
       {
         key: 'moments-content-filters',
@@ -829,8 +1040,7 @@ const layoutEditContextActions = computed<LayoutEditQuickSettingsAction[]>(() =>
     ]
   }
 
-  if (activatedPage.value !== AppPage.Home || layoutEditDockPageConfig.value?.useOriginalBiliPage)
-    return []
+  if (activatedPage.value !== AppPage.Home || isCurrentPageUsingOriginalBiliPage.value) return []
 
   if (homeActivatedPage.value === HomeSubPage.ForYou) {
     return [
@@ -889,10 +1099,9 @@ const layoutEditContextActions = computed<LayoutEditQuickSettingsAction[]>(() =>
 
 function openLayoutEditPageModeSettings() {
   const dockPage = layoutEditDockPage.value
-  if (!dockPage)
-    return
+  if (!dockPage) return
 
-  openSettings({
+  openSettingsOverlay({
     menu: 'BewlyComponents',
     secondaryPage: 'dock',
     targetTitleKey: dockPage.i18nKey,
@@ -901,7 +1110,7 @@ function openLayoutEditPageModeSettings() {
 
 function openLayoutEditGridSettings() {
   if (layoutEditGridActionKind.value === 'moments') {
-    openSettings({
+    openSettingsOverlay({
       menu: 'BewlyPages',
       secondaryPage: 'moments',
       targetTitleKey: 'settings.moments_grid_columns',
@@ -910,7 +1119,7 @@ function openLayoutEditGridSettings() {
   }
 
   if (layoutEditGridActionKind.value === 'video-card') {
-    openSettings({
+    openSettingsOverlay({
       menu: 'BewlyComponents',
       secondaryPage: 'video-card',
       targetTitleKey: 'settings.grid_breakpoints',
@@ -919,7 +1128,7 @@ function openLayoutEditGridSettings() {
 }
 
 function openLayoutEditDockPositionSettings() {
-  openSettings({
+  openSettingsOverlay({
     menu: 'BewlyComponents',
     secondaryPage: 'dock',
     targetTitleKey: 'settings.dock_position',
@@ -927,7 +1136,7 @@ function openLayoutEditDockPositionSettings() {
 }
 
 function openLayoutEditTopBarModeSettings() {
-  openSettings({
+  openSettingsOverlay({
     menu: 'BewlyComponents',
     secondaryPage: 'topbar',
     targetTitleKey: 'topbar.top_bar_switcher',
@@ -935,7 +1144,7 @@ function openLayoutEditTopBarModeSettings() {
 }
 
 function openLayoutEditSearchResultsSettings() {
-  openSettings({
+  openSettingsOverlay({
     menu: 'BewlyPages',
     secondaryPage: 'search',
     targetTitleKey: 'settings.group_search_results',
@@ -943,35 +1152,36 @@ function openLayoutEditSearchResultsSettings() {
 }
 
 function openLayoutEditContextSettings(action: LayoutEditQuickSettingsAction) {
-  openSettings({
+  openSettingsOverlay({
     menu: action.menu,
     secondaryPage: action.secondaryPage,
     targetTitleKey: action.targetTitleKey,
   })
 }
 
-watch(isLayoutEditing, (editing) => {
-  if (editing) {
-    mainAppRef.value?.querySelector<HTMLElement>(':focus')?.blur()
-    startLayoutEditTargetObserver()
+watch(
+  isLayoutEditing,
+  (editing) => {
+    if (editing) {
+      mainAppRef.value?.querySelector<HTMLElement>(':focus')?.blur()
+      startLayoutEditTargetObserver()
+      window.setTimeout(scheduleLayoutEditTargetsRefresh, 350)
+      window.setTimeout(scheduleLayoutEditTargetsRefresh, 1200)
+      window.setTimeout(scheduleLayoutEditTargetsRefresh, 2500)
+    } else {
+      stopLayoutEditTargetObserver()
+    }
+  },
+  { immediate: true },
+)
+
+watch(
+  () => settings.value.dockPosition,
+  () => {
+    nextTick(scheduleLayoutEditTargetsRefresh)
     window.setTimeout(scheduleLayoutEditTargetsRefresh, 350)
-    window.setTimeout(scheduleLayoutEditTargetsRefresh, 1200)
-    window.setTimeout(scheduleLayoutEditTargetsRefresh, 2500)
-  }
-  else {
-    stopLayoutEditTargetObserver()
-  }
-}, { immediate: true })
-
-watch(() => settings.value.showLayoutEditButton, (visible) => {
-  if (!visible && isLayoutEditing.value)
-    exitLayoutEditMode()
-})
-
-watch(() => settings.value.dockPosition, () => {
-  nextTick(scheduleLayoutEditTargetsRefresh)
-  window.setTimeout(scheduleLayoutEditTargetsRefresh, 350)
-})
+  },
+)
 
 watch(activatedPage, scheduleLayoutEditTargetsRefresh)
 
@@ -989,15 +1199,41 @@ watch(
 useEventListener(window, 'resize', scheduleLayoutEditTargetsRefresh)
 useEventListener(window, 'scroll', scheduleLayoutEditTargetsRefresh, { passive: true })
 onUnmounted(stopLayoutEditTargetObserver)
-const scrollViewportRef = ref<HTMLElement | null>(null)
+function getDocumentScrollElement(): HTMLElement | null {
+  return (document.scrollingElement || document.documentElement) as HTMLElement | null
+}
+const scrollViewportRef = shallowRef<HTMLElement | null>(null)
+// 仅在 iframe 原版页面时由内部页面报告滚动条占位；原生文档滚动下 fixed 元素天然止于滚动条左侧。
+const iframeScrollbarGutter = ref<number | null>(null)
+
+function blurActiveElementOnBackgroundMouseDown(target: EventTarget | null) {
+  const activeElement = findLeafActiveElement(document) ?? getActiveElement()
+  if (
+    !activeElement ||
+    activeElement === target ||
+    activeElement === document.body ||
+    activeElement === document.documentElement
+  )
+    return
+
+  if (activeElement instanceof HTMLElement || activeElement instanceof SVGElement)
+    activeElement.blur()
+}
 
 function handlePageBackgroundMouseDown(event: MouseEvent) {
   // Only background elements bind this with .self. Avoid starting a native
   // selection across the feed from its gutters, while keeping card text selectable.
-  if (activatedPage.value === AppPage.Home && event.button === 0)
-    event.preventDefault()
+  if (activatedPage.value !== AppPage.Home || event.button !== 0) return
+
+  // Preventing default mousedown suppresses native drag-selection, but also
+  // suppresses the browser's default focus clearing (blur) on focused controls.
+  event.preventDefault()
+  blurActiveElementOnBackgroundMouseDown(event.currentTarget)
 }
 const loadMoreSentinelRef = ref<HTMLElement>() // ✅ IntersectionObserver 哨兵元素
+const LOAD_MORE_SENTINEL_ROOT_MARGIN_PX = 200
+let isLoadMoreSentinelIntersecting = false
+let lastBewlyScrollTop = 0
 const handlePageRefresh = ref<() => void>()
 const handleReachBottom = ref<() => void>()
 const handleUndoRefresh = ref<() => void>()
@@ -1006,48 +1242,104 @@ const canRefreshHomeSubPage = ref<boolean>(false)
 // 使用新的枚举状态管理撤销/前进按钮
 const undoForwardState = ref<UndoForwardState>(UndoForwardState.Hidden)
 const canRefreshCurrentPage = computed((): boolean => {
-  return activatedPage.value !== AppPage.Home || homeActivatedPage.value === HomeSubPage.ForYou || canRefreshHomeSubPage.value
+  return (
+    activatedPage.value !== AppPage.Home ||
+    homeActivatedPage.value !== HomeSubPage.Following ||
+    canRefreshHomeSubPage.value
+  )
 })
 let refreshScrollTimer: ReturnType<typeof setTimeout> | undefined
+let pendingRefreshHandler: (() => void) | undefined
+// 高 DPI 缩放（如 125%/150%）或惯性回弹后 scrollTop 可能停留在 (0, 1] 的亚像素值，
+// 统一按 1px 容差判定“已在顶部”，避免 reachTop、回顶与刷新分流口径不一致。
+const SCROLL_TOP_EPSILON = 1
 
 function cancelPendingPageRefresh() {
   clearTimeout(refreshScrollTimer)
   refreshScrollTimer = undefined
+  pendingRefreshHandler = undefined
 }
 
 onBeforeUnmount(cancelPendingPageRefresh)
 
 const handleThrottledPageRefresh = useThrottleFn(() => {
-  cancelPendingPageRefresh()
-  if (!canRefreshCurrentPage.value)
+  if (!canRefreshCurrentPage.value) {
+    cancelPendingPageRefresh()
     return
+  }
 
+  const refresh = handlePageRefresh.value
   const viewport = scrollViewportRef.value
   if (!viewport) {
-    handlePageRefresh.value?.()
+    cancelPendingPageRefresh()
+    refresh?.()
     return
   }
-  if (viewport.scrollTop === 0) {
-    handlePageRefresh.value?.()
-  }
-  else {
-    handleBackToTop()
-    const refresh = handlePageRefresh.value
-    const deadline = performance.now() + 3000
-    const checkScrollComplete = () => {
-      refreshScrollTimer = undefined
-      if (!viewport.isConnected || viewport !== scrollViewportRef.value || refresh !== handlePageRefresh.value)
-        return
 
-      if (viewport.scrollTop <= 1) {
-        refresh?.()
-      }
-      else if (performance.now() < deadline) {
-        refreshScrollTimer = setTimeout(checkScrollComplete, 50)
-      }
-    }
-    refreshScrollTimer = setTimeout(checkScrollComplete, 100)
+  if (viewport.scrollTop <= SCROLL_TOP_EPSILON) {
+    cancelPendingPageRefresh()
+    if (viewport.scrollTop > 0) jumpScrollTo(viewport, 0)
+    syncReactiveScrollState(0)
+    refresh?.()
+    return
   }
+
+  // 同一页签的回顶刷新仍在等待滚动结束时，不因连续点击而反复取消并拖延刷新。
+  if (refreshScrollTimer !== undefined && pendingRefreshHandler === refresh) {
+    if (!isProgrammaticScrollActive(viewport)) handleBackToTop()
+    return
+  }
+
+  cancelPendingPageRefresh()
+  pendingRefreshHandler = refresh
+  handleBackToTop()
+  const deadline = performance.now() + 3000
+  let lastObservedScrollTop = viewport.scrollTop
+
+  const completeRefreshAtTop = () => {
+    cancelPendingPageRefresh()
+    if (viewport.scrollTop > 0) jumpScrollTo(viewport, 0)
+    syncReactiveScrollState(0)
+    refresh?.()
+  }
+
+  const checkScrollComplete = () => {
+    refreshScrollTimer = undefined
+    if (
+      !viewport.isConnected ||
+      viewport !== scrollViewportRef.value ||
+      refresh !== handlePageRefresh.value
+    ) {
+      pendingRefreshHandler = undefined
+      return
+    }
+
+    const currentScrollTop = viewport.scrollTop
+    if (currentScrollTop <= SCROLL_TOP_EPSILON) {
+      completeRefreshAtTop()
+      return
+    }
+
+    const scrollingProgrammatically = isProgrammaticScrollActive(viewport)
+    if (!scrollingProgrammatically) {
+      // 用户主动向下滚离顶部时尊重手动打断；其余情况（如平滑滚动收尾误差或系统减少动态效果）补齐回顶并完成刷新。
+      if (currentScrollTop > lastObservedScrollTop + 20) {
+        pendingRefreshHandler = undefined
+        return
+      }
+      completeRefreshAtTop()
+      return
+    }
+
+    if (performance.now() >= deadline) {
+      completeRefreshAtTop()
+      return
+    }
+
+    lastObservedScrollTop = currentScrollTop
+    refreshScrollTimer = setTimeout(checkScrollComplete, 50)
+  }
+  refreshScrollTimer = setTimeout(checkScrollComplete, 100)
 }, 500)
 const handleThrottledReachBottom = useThrottleFn(() => handleReachBottom.value?.(), 200)
 const handleThrottledBackToTop = useThrottleFn(() => handleBackToTop(), 500)
@@ -1056,10 +1348,18 @@ const handleThrottledPageForwardRefresh = useThrottleFn(() => handleForwardRefre
 const topBarRef = ref()
 const reachTop = ref<boolean>(true)
 const scrollTop = ref<number>(0)
+// TopBarHeader 的滚动遮罩在 120px 内完成渐入；超过该阈值后钳位，避免长列表滚动时每帧触发响应式更新。
+const TOP_BAR_MASK_RAMP_SCROLL_PX = 120
+
+function syncReactiveScrollState(rawScrollTop: number) {
+  const clampedScrollTop = Math.min(Math.max(0, rawScrollTop), TOP_BAR_MASK_RAMP_SCROLL_PX)
+  if (scrollTop.value !== clampedScrollTop) scrollTop.value = clampedScrollTop
+  const nextReachTop = rawScrollTop <= SCROLL_TOP_EPSILON
+  if (reachTop.value !== nextReachTop) reachTop.value = nextReachTop
+}
 
 watch(isHomeTabSwitching, (switching) => {
-  if (switching)
-    return
+  if (switching) return
 
   // IntersectionObserver may have reported an intersection while callbacks were
   // suspended. Recheck once after restoration so a genuinely short/bottom page
@@ -1067,18 +1367,30 @@ watch(isHomeTabSwitching, (switching) => {
   requestAnimationFrame(() => {
     const viewport = scrollViewportRef.value
     const sentinel = loadMoreSentinelRef.value
-    if (!viewport || !sentinel || isHomeTabSwitching.value)
-      return
+    if (!viewport || !sentinel || isHomeTabSwitching.value) return
 
-    const viewportRect = viewport.getBoundingClientRect()
+    const isDocScroll =
+      viewport === document.scrollingElement ||
+      viewport === document.documentElement ||
+      viewport === document.body
+    const viewportTop = isDocScroll ? 0 : viewport.getBoundingClientRect().top
+    const viewportBottom = isDocScroll
+      ? window.innerHeight
+      : viewport.getBoundingClientRect().bottom
     const sentinelRect = sentinel.getBoundingClientRect()
-    if (sentinelRect.top <= viewportRect.bottom + 200 && sentinelRect.bottom >= viewportRect.top)
+    if (
+      sentinelRect.top <= viewportBottom + LOAD_MORE_SENTINEL_ROOT_MARGIN_PX &&
+      sentinelRect.bottom >= viewportTop
+    )
       handleThrottledReachBottom()
   })
 })
 
 const iframeDrawerURL = ref<string>('')
 const showIframeDrawer = ref<boolean>(false)
+// 每次打开分配新 id，替换已打开的弹窗时重新挂载 iframe
+const videoDialog = ref<{ id: number; url: string } | null>(null)
+let videoDialogId = 0
 
 // 添加活跃抽屉状态管理
 const activeDrawer = ref<DrawerType>(DrawerType.None)
@@ -1090,27 +1402,46 @@ function setActiveDrawer(drawer: DrawerType) {
 const hideUIForIframePhotoViewer = ref<boolean>(false)
 
 const iframePageRef = ref()
-useEventListener(window, 'message', ({ data, source }) => {
-  if (typeof data !== 'string')
+// 只接受当前 Bewly 界面持有的 iframe 请求；消息仅携带关键词，不接受任意跳转 URL。
+useEventListener(window, 'message', ({ data, source, origin }) => {
+  if (
+    data?.type !== IFRAME_SEARCH_NAVIGATION ||
+    typeof data.keyword !== 'string' ||
+    !data.keyword.trim()
+  )
     return
 
-  const iframe = iframePageRef.value?.$el?.querySelector('iframe')
-  if (!iframe || source !== iframe.contentWindow)
+  const frames = document
+    .getElementById('bewly')
+    ?.shadowRoot?.querySelectorAll<HTMLIFrameElement>('iframe')
+  const frame = Array.from(frames ?? []).find((iframe) => iframe.contentWindow === source)
+  if (!frame) return
+  try {
+    if (
+      new URL(frame.src).origin !== origin ||
+      !/^https?:\/\/(?:[\w-]+\.)?bilibili\.com$/.test(origin)
+    )
+      return
+  } catch {
     return
+  }
+
+  navigateToPluginSearchResults(data.keyword)
+})
+useEventListener(window, 'message', ({ data, source }) => {
+  if (typeof data !== 'string') return
+
+  const iframe = iframePageRef.value?.$el?.querySelector('iframe')
+  if (!iframe || source !== iframe.contentWindow) return
 
   switch (data) {
     case IFRAME_PAGE_SWITCH_BEWLY:
-      {
-        const currentDockItemConfig = settingsStore.getDockItemConfigByPage(activatedPage.value)
-        if (currentDockItemConfig)
-          currentDockItemConfig.useOriginalBiliPage = false
-      }
-      break
     case IFRAME_PAGE_SWITCH_BILI:
       {
+        clearPageViewOverride()
         const currentDockItemConfig = settingsStore.getDockItemConfigByPage(activatedPage.value)
         if (currentDockItemConfig)
-          currentDockItemConfig.useOriginalBiliPage = true
+          currentDockItemConfig.useOriginalBiliPage = data === IFRAME_PAGE_SWITCH_BILI
       }
       break
   }
@@ -1119,8 +1450,7 @@ useEventListener(window, 'message', ({ data, source }) => {
 // 监听来自iframe的图片预览器状态
 useEventListener(window, 'message', ({ data, source }) => {
   // 确保消息来自iframe
-  if (!data || data.type !== 'IFRAME_PHOTO_VIEWER_STATE')
-    return
+  if (!data || data.type !== IFRAME_PHOTO_VIEWER_STATE) return
 
   // 检查消息来源是否是iframe
   const iframe = iframePageRef.value?.$el?.querySelector('iframe')
@@ -1129,130 +1459,155 @@ useEventListener(window, 'message', ({ data, source }) => {
   }
 })
 
-// 监听来自父页面的黑暗模式切换消息（用于iframe跨域场景）
-useEventListener(window, 'message', ({ data, source }) => {
-  // 只处理来自父窗口的消息
-  if (source !== window.parent)
-    return
-
-  if (!data || typeof data !== 'object' || Array.isArray(data))
-    return
-
-  const { type, isDark, darkModeBaseColor } = data
-
-  if (type === 'iframeDarkModeChange') {
-    // 在iframe环境中，只更新DOM样式，不修改用户的主题设置
-    // 避免覆盖用户选择的设备或定时主题模式
-    if (isInIframe()) {
-      // Check if we should apply selective dark mode (plugin UI only) on festival pages
-      const isSelectiveDark = isFestivalPage()
-
-      // 立即更新DOM样式，不修改settings.value.theme
-      if (isDark) {
-        // Always apply to plugin container
-        document.querySelector('#bewly')?.classList.add('dark')
-
-        // Only apply global styles if not on festival pages
-        if (!isSelectiveDark) {
-          document.documentElement.classList.add('dark')
-          document.body?.classList.add('dark')
-        }
-
-        // 如果提供了深色模式基准颜色，则应用它（仅应用到DOM，不修改设置）
-        if (darkModeBaseColor) {
-          document.documentElement.style.setProperty('--bew-dark-base-color', darkModeBaseColor)
-          // 对于Shadow DOM也需要设置
-          const bewlyContainer = document.getElementById('bewly')
-          if (bewlyContainer?.shadowRoot) {
-            const shadowHost = bewlyContainer
-            shadowHost.style.setProperty('--bew-dark-base-color', darkModeBaseColor)
-          }
-        }
-      }
-      else {
-        document.querySelector('#bewly')?.classList?.remove('dark')
-
-        // Only remove global classes if not in selective mode
-        if (!isSelectiveDark) {
-          document.documentElement.classList.remove('dark')
-          document.body?.classList.remove('dark')
-        }
-      }
-
-      // 强制重新计算样式
-      void document.documentElement.offsetHeight
-    }
-  }
-}, { passive: true })
 const iframePageURL = computed((): string => {
-  // If the iframe is not the BiliBili homepage or in iframe, then don't show the iframe page
-  if (!isHomePage(window.self.location.href) || isInIframe())
-    return ''
-  const currentDockItemConfig = settings.value.dockItemsConfig.find(e => e.page === activatedPage.value)
-  if (currentDockItemConfig) {
-    return currentDockItemConfig.useOriginalBiliPage || !mainStore.getDockItemByPage(activatedPage.value)?.hasBewlyPage ? mainStore.getBiliWebPageURLByPage(activatedPage.value) : ''
-  }
-  return ''
+  return isCurrentPageUsingOriginalBiliPage.value
+    ? mainStore.getBiliWebPageURLByPage(activatedPage.value)
+    : ''
 })
 const showBewlyPage = computed((): boolean => {
-  if (isInIframe())
-    return false
+  if (isInIframe()) return false
 
   // SearchResults 页面是虚拟页面，不在 dockItems 中，但应该显示
   if (activatedPage.value === AppPage.SearchResults) {
-    return isHomePage() && !settings.value.useOriginalBilibiliHomepage
+    return isCurrentHomePage.value && !settings.value.useOriginalBilibiliHomepage
   }
 
   const dockItem = mainStore.getDockItemByPage(activatedPage.value)
-  if (!dockItem?.hasBewlyPage)
-    return false
+  if (!dockItem?.hasBewlyPage) return false
 
-  if (iframePageURL.value)
-    return false
+  if (iframePageURL.value) return false
 
-  return isHomePage() && !settings.value.useOriginalBilibiliHomepage
+  return isCurrentHomePage.value && !settings.value.useOriginalBilibiliHomepage
 })
+
+const canArrangeMoments = computed(
+  () => isLayoutEditing.value && showBewlyPage.value && activatedPage.value === AppPage.Moments,
+)
+// 从动态页编辑入口打开设置时，先让设置浮层接管快捷键和点击，关闭后继续编辑。
+const momentsEditSettingsOpen = computed(
+  () => canArrangeMoments.value && settingsOverlayVisible.value,
+)
+const arrangingMoments = ref(false)
+watch(canArrangeMoments, (available) => {
+  if (!available) arrangingMoments.value = false
+})
+
+watch(
+  iframePageURL,
+  (url) => {
+    if (!url) iframeScrollbarGutter.value = null
+  },
+  { flush: 'sync' },
+)
+
+const pageScrollbarGutter = computed(() => {
+  if (showBewlyPage.value) return 0
+  if (iframePageURL.value) return iframeScrollbarGutter.value ?? 0
+  return 0
+})
+// 原版页面的文档滚动条不需要让位，但 Dock 需要据此收紧与滚动条之间的边距。
+const documentScrollbarWidth = ref(0)
+function measureDocumentScrollbar() {
+  documentScrollbarWidth.value = Math.max(
+    0,
+    window.innerWidth - document.documentElement.clientWidth,
+  )
+}
+useResizeObserver(document.documentElement, measureDocumentScrollbar)
+useEventListener(window, 'resize', measureDocumentScrollbar, { passive: true })
+const pageScrollbarSize = computed(() => pageScrollbarGutter.value || documentScrollbarWidth.value)
+
+// 课堂播放页右侧已有原站悬浮导航，隐藏插件 Dock 与侧边栏避免重叠。
+const hideDockAndSideBar = computed((): boolean => isCheesePlaybackPage(currentPageUrl.value))
+
+// Bewly 页面关闭时没有可切换的插件页，Dock 作为全站导航显示在所有页面。
+const showDock = computed((): boolean => {
+  if (!settings.value.enableDock || hideDockAndSideBar.value) return false
+
+  return (
+    settings.value.useOriginalBilibiliHomepage ||
+    settings.value.alwaysUseDock ||
+    showBewlyPage.value ||
+    Boolean(iframePageURL.value)
+  )
+})
+
+const showSideBar = computed((): boolean => {
+  return (
+    settings.value.enableDock &&
+    settings.value.enableSideBar &&
+    !hideDockAndSideBar.value &&
+    !showDock.value
+  )
+})
+
+watch(
+  () => settings.value.showLayoutEditButton && (showDock.value || showSideBar.value),
+  (canEditLayout) => {
+    if (!canEditLayout && isLayoutEditing.value) exitLayoutEditMode()
+  },
+)
 
 // App outlives page components. Drop outgoing closures before the next page
 // registers its actions so evicted KeepAlive pages and their lists can be collected.
-watch([activatedPage, () => activatedPage.value === AppPage.Home ? homeActivatedPage.value : undefined, showBewlyPage], () => {
-  cancelPendingPageRefresh()
-  handlePageRefresh.value = undefined
-  handleReachBottom.value = undefined
-  handleUndoRefresh.value = undefined
-  handleForwardRefresh.value = undefined
-  undoForwardState.value = UndoForwardState.Hidden
-  canRefreshHomeSubPage.value = false
-}, { flush: 'sync' })
+watch(
+  [
+    activatedPage,
+    () => (activatedPage.value === AppPage.Home ? homeActivatedPage.value : undefined),
+    showBewlyPage,
+  ],
+  () => {
+    cancelPendingPageRefresh()
+    handlePageRefresh.value = undefined
+    handleReachBottom.value = undefined
+    handleUndoRefresh.value = undefined
+    handleForwardRefresh.value = undefined
+    undoForwardState.value = UndoForwardState.Hidden
+    canRefreshHomeSubPage.value = false
+  },
+  { flush: 'sync' },
+)
 
 // Keep the browser tab title in sync with the page selected from the Dock.
 // Search results manages its own keyword-aware title in SearchResults.vue.
 const dockPageTitle = computed<string | undefined>(() => {
-  if (activatedPage.value === AppPage.SearchResults)
+  if (settings.value.useOriginalBilibiliHomepage || activatedPage.value === AppPage.SearchResults)
     return undefined
 
-  const titleKey = activatedPage.value === AppPage.Home
-    ? mainStore.homeTabs.find(tab => tab.page === homeActivatedPage.value)?.i18nKey
-    : mainStore.getDockItemByPage(activatedPage.value)?.i18nKey
+  const titleKey =
+    activatedPage.value === AppPage.Home
+      ? mainStore.homeTabs.find((tab) => tab.page === homeActivatedPage.value)?.i18nKey
+      : mainStore.getDockItemByPage(activatedPage.value)?.i18nKey
 
-  if (!titleKey)
-    return undefined
+  if (!titleKey) return undefined
 
-  if (activatedPage.value === AppPage.Home)
-    return `首页-${t(titleKey)}-哔哩哔哩`
+  if (activatedPage.value === AppPage.Home) return `首页-${t(titleKey)}-哔哩哔哩`
 
   return `${t(titleKey)} - 哔哩哔哩`
 })
 
-watch(dockPageTitle, (title) => {
-  if (title && isHomePage())
-    document.title = title
-}, { immediate: true })
+watch(
+  dockPageTitle,
+  (title) => {
+    if (title && isHomePage()) document.title = title
+  },
+  { immediate: true },
+)
+
+const isOriginalTopBarActive = computed(() =>
+  shouldShowOriginalBilibiliTopBar(
+    settings.value.enableTopBarModule,
+    settings.value.enableTopBar,
+    settings.value.useOriginalBilibiliTopBar,
+  ),
+)
 
 const showTopBar = computed((): boolean => {
+  // 模块关闭时不挂载顶栏组件，账号同步由 useAccountSync 继续负责。
+  if (!settings.value.enableTopBarModule) return false
+
   // When using the open in drawer feature, the iframe inside the page will hide the top bar
-  if (isVideoOrBangumiPage() && isInIframe())
-    return false
+  if (isVideoOrBangumiPage() && isInIframe()) return false
 
   // when user open the notifications page as a drawer, don't show the top bar
   if (isNotificationPage() && settings.value.openNotificationsPageAsDrawer && isInIframe())
@@ -1260,17 +1615,18 @@ const showTopBar = computed((): boolean => {
 
   // Always show TopBar in the outer layer, never inside iframe
   // This ensures TopBar is always visible outside of iframe content
-  if (isInIframe())
-    return false
+  if (isInIframe()) return false
 
   // when using original bilibili homepage, show top bar
-  return settings.value.useOriginalBilibiliHomepage
-  // when on home page and not using original bilibili page, show top bar
-    || (isHomePage() && !settingsStore.getDockItemIsUseOriginalBiliPage(activatedPage.value))
-  // when using original bilibili page on home page, show top bar in outer layer
-    || (isHomePage() && settingsStore.getDockItemIsUseOriginalBiliPage(activatedPage.value))
-  // when not on home page, show top bar
-    || !isHomePage()
+  return (
+    settings.value.useOriginalBilibiliHomepage ||
+    // when on home page and not using original bilibili page, show top bar
+    (isHomePage() && !isCurrentPageUsingOriginalBiliPage.value) ||
+    // when using original bilibili page on home page, show top bar in outer layer
+    (isHomePage() && isCurrentPageUsingOriginalBiliPage.value) ||
+    // when not on home page, show top bar
+    !isHomePage()
+  )
 })
 
 function getActiveElement(): Element | null {
@@ -1279,19 +1635,69 @@ function getActiveElement(): Element | null {
 }
 
 function isEditableElement(element: Element | null): boolean {
-  return element instanceof HTMLInputElement
-    || element instanceof HTMLTextAreaElement
-    || element instanceof HTMLSelectElement
-    || (element instanceof HTMLElement && (element.isContentEditable || !!element.closest('[contenteditable="true"]')))
+  return (
+    element instanceof HTMLInputElement ||
+    element instanceof HTMLTextAreaElement ||
+    element instanceof HTMLSelectElement ||
+    (element instanceof HTMLElement &&
+      (element.isContentEditable || !!element.closest('[contenteditable="true"]')))
+  )
 }
+
+watch(
+  showBewlyPage,
+  (visible) => {
+    scrollViewportRef.value = visible ? getDocumentScrollElement() : null
+  },
+  { immediate: true, flush: 'sync' },
+)
+
+const isFullPageIframeActive = computed(() =>
+  Boolean(
+    isCurrentHomePage.value &&
+    !settings.value.useOriginalBilibiliHomepage &&
+    !showBewlyPage.value &&
+    iframePageURL.value,
+  ),
+)
+
+const shouldLockDocumentScroll = computed(() => {
+  if (!isCurrentHomePage.value || settings.value.useOriginalBilibiliHomepage) return false
+  // 视频弹窗、抽屉或全屏 iframe 页打开时锁定底层文档滚动，防止滚轮链穿与双滚动条（#1495）
+  return Boolean(videoDialog.value || showIframeDrawer.value || isFullPageIframeActive.value)
+})
+
+watch(
+  shouldLockDocumentScroll,
+  (locked) => {
+    document.documentElement.classList.toggle('bewly-scroll-locked', locked)
+  },
+  { immediate: true },
+)
+
+watch(
+  isFullPageIframeActive,
+  (active) => {
+    document.documentElement.classList.toggle('bewly-iframe-page-active', active)
+  },
+  { immediate: true },
+)
 
 function focusScrollViewport(options: { force?: boolean } = {}) {
   nextTick(() => {
     const viewport = scrollViewportRef.value
-    if (!viewport || !showBewlyPage.value)
+    if (!viewport || !showBewlyPage.value) return
+    if (
+      viewport === document.scrollingElement ||
+      viewport === document.documentElement ||
+      viewport === document.body
+    )
       return
 
-    if (!options.force && (showSettings.value || activeDrawer.value !== DrawerType.None || isEditableElement(getActiveElement())))
+    if (
+      !options.force &&
+      (activeDrawer.value !== DrawerType.None || isEditableElement(getActiveElement()))
+    )
       return
 
     viewport.focus({ preventScroll: true })
@@ -1300,20 +1706,67 @@ function focusScrollViewport(options: { force?: boolean } = {}) {
 
 const isFirstTimeActivatedPageChange = ref<boolean>(true)
 function syncNavigationUrl() {
+  if (!isHomePage() || settings.value.useOriginalBilibiliHomepage) return
+  if (document.documentElement.classList.contains(BEWLY_IFRAME_DRAWER_HOST_CLASS)) return
+
   const url = new URL(window.location.href)
-  url.searchParams.set('page', activatedPage.value)
-  if (activatedPage.value === AppPage.Home)
-    url.searchParams.set('tab', homeActivatedPage.value)
-  else
-    url.searchParams.delete('tab')
+  // 停留在默认首页及默认标签时不写入参数，切换后再记录 page/tab；顶栏强制 Bewly 视图时一并保留 view 参数。
+  const keepViewOverride =
+    pageViewOverride.value === 'bewly' && activatedPage.value !== AppPage.SearchResults
+  const keepTab =
+    activatedPage.value === AppPage.Home &&
+    homeActivatedPage.value !== getDefaultHomeSubPage(settings.value.homePageTabVisibilityList)
+  const keepPage =
+    keepTab ||
+    keepViewOverride ||
+    activatedPage.value !== AppPage.Home ||
+    getDefaultAppPage() !== AppPage.Home
+  if (keepPage) url.searchParams.set('page', activatedPage.value)
+  else url.searchParams.delete('page')
+  if (keepTab) url.searchParams.set('tab', homeActivatedPage.value)
+  else url.searchParams.delete('tab')
+  if (keepViewOverride) url.searchParams.set('view', 'bewly')
+  else url.searchParams.delete('view')
   if (url.href !== window.location.href)
     window.history.replaceState(window.history.state, '', url.href)
 }
 
-watch(homeActivatedPage, () => {
-  if (isHomePage() && activatedPage.value === AppPage.Home)
+function clearPageViewOverride() {
+  if (pageViewOverride.value === null) return
+  pageViewOverride.value = null
+  syncNavigationUrl()
+}
+
+function openBewlyPage(page: AppPage, options?: { forceBewly?: boolean }) {
+  const forceBewly = options?.forceBewly ?? true
+  const wasUsingOriginalBiliPage = isCurrentPageUsingOriginalBiliPage.value
+  pageViewOverride.value = forceBewly ? 'bewly' : null
+
+  if (activatedPage.value === page) {
     syncNavigationUrl()
-}, { immediate: true })
+    if (wasUsingOriginalBiliPage && !isCurrentPageUsingOriginalBiliPage.value) {
+      const viewport = scrollViewportRef.value
+      if (viewport) jumpScrollTo(viewport, 0)
+      focusScrollViewport()
+    }
+  } else {
+    activatedPage.value = page
+    syncNavigationUrl()
+  }
+
+  if (isHomePage() && !isSearchResultsPage() && page !== AppPage.SearchResults) {
+    topBarStore.searchKeyword = ''
+    clearSearchParamsFromUrl()
+  }
+}
+
+watch(
+  homeActivatedPage,
+  () => {
+    if (isHomePage() && activatedPage.value === AppPage.Home) syncNavigationUrl()
+  },
+  { immediate: true },
+)
 
 watch(
   () => activatedPage.value,
@@ -1322,7 +1775,10 @@ watch(
       syncNavigationUrl()
     }
 
-    scrollViewportRef.value?.scrollTo({ top: 0 })
+    const viewport = scrollViewportRef.value
+    if (viewport) jumpScrollTo(viewport, 0)
+    lastBewlyScrollTop = 0
+    syncReactiveScrollState(viewport?.scrollTop ?? window.scrollY ?? 0)
     focusScrollViewport()
     isFirstTimeActivatedPageChange.value = false
   },
@@ -1332,135 +1788,161 @@ watch(
 watch(
   () => showBewlyPage.value,
   (visible) => {
-    if (visible)
+    if (visible) {
+      syncReactiveScrollState(scrollViewportRef.value?.scrollTop ?? window.scrollY ?? 0)
       focusScrollViewport()
+    }
   },
   { immediate: true, flush: 'post' },
 )
 
-watch([() => showTopBar.value, () => activatedPage.value], () => {
-  // Remove the original Bilibili top bar when using original bilibili page to avoid two top bars showing
-  const biliHeader = document.querySelector('.bili-header') as HTMLElement | null
-  if (biliHeader && isHomePage()) {
-    if (settingsStore.getDockItemIsUseOriginalBiliPage(activatedPage.value) && !isInIframe()) {
+let managedBiliHeaderVisibility: {
+  element: HTMLElement
+  value: string
+  priority: string
+} | null = null
+
+function restoreManagedBiliHeaderVisibility() {
+  if (!managedBiliHeaderVisibility) return
+  const { element, value, priority } = managedBiliHeaderVisibility
+  managedBiliHeaderVisibility = null
+  if (value) element.style.setProperty('visibility', value, priority)
+  else element.style.removeProperty('visibility')
+}
+
+watch(
+  [
+    () => showTopBar.value,
+    () => isCurrentPageUsingOriginalBiliPage.value,
+    () => settings.value.useOriginalBilibiliHomepage,
+  ],
+  () => {
+    // Remove the original Bilibili top bar when using original bilibili page to avoid two top bars showing
+    const biliHeader = document.querySelector('.bili-header') as HTMLElement | null
+    const shouldHideBiliHeader = Boolean(
+      biliHeader &&
+      isHomePage() &&
+      isCurrentPageUsingOriginalBiliPage.value &&
+      !isInIframe() &&
+      !settings.value.useOriginalBilibiliHomepage,
+    )
+
+    if (
+      managedBiliHeaderVisibility &&
+      (!shouldHideBiliHeader || managedBiliHeaderVisibility.element !== biliHeader)
+    ) {
+      restoreManagedBiliHeaderVisibility()
+    }
+
+    if (shouldHideBiliHeader && biliHeader) {
+      if (!managedBiliHeaderVisibility) {
+        managedBiliHeaderVisibility = {
+          element: biliHeader,
+          value: biliHeader.style.getPropertyValue('visibility'),
+          priority: biliHeader.style.getPropertyPriority('visibility'),
+        }
+      }
       biliHeader.style.visibility = 'hidden'
     }
-    else {
-      biliHeader.style.visibility = 'visible'
-    }
-  }
-}, { immediate: true })
+  },
+  { immediate: true },
+)
+
+onScopeDispose(restoreManagedBiliHeaderVisibility)
 
 // Setup necessary settings watchers
 setupNecessarySettingsWatchers()
 let scrollingEmitted = false
-let isAppMounted = false
-let stopHomeKeyStroke: (() => void) | null = null
 let stopLoadMoreIntersectionObserver: (() => void) | null = null
 
-function handleMetaHomeKeydown(e: KeyboardEvent) {
-  if (e.key === 'ArrowUp' && e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
-    handleThrottledBackToTop()
-    focusScrollViewport({ force: true })
-    e.preventDefault()
+let lastOriginalTopBarScrolled: boolean | null = null
+let stopDocumentScrollSubscription: (() => void) | null = null
+
+function handleDocumentScrollFrame(frameScrollTop: number) {
+  if (showBewlyPage.value) {
+    handleUnifiedBewlyScrollFrame(frameScrollTop)
+    return
   }
+
+  syncReactiveScrollState(frameScrollTop)
 }
 
-function handleDocumentScroll() {
-  scrollTop.value = window.scrollY
-  reachTop.value = window.scrollY <= 0
-}
+watch(
+  [showBewlyPage, loadMoreSentinelRef],
+  ([visible, sentinel]) => {
+    stopLoadMoreIntersectionObserver?.()
+    stopLoadMoreIntersectionObserver = null
+    isLoadMoreSentinelIntersecting = false
+    if (!visible || !sentinel) return
+
+    const { stop } = useIntersectionObserver(
+      loadMoreSentinelRef,
+      ([{ isIntersecting }]) => {
+        isLoadMoreSentinelIntersecting = isIntersecting
+        if (isIntersecting && !isHomeTabSwitching.value) {
+          handleThrottledReachBottom()
+        }
+      },
+      {
+        root: null,
+        rootMargin: `${LOAD_MORE_SENTINEL_ROOT_MARGIN_PX}px`, // 提前 200px 触发加载
+        threshold: 0,
+      },
+    )
+    stopLoadMoreIntersectionObserver = stop
+  },
+  { flush: 'post' },
+)
 
 onMounted(() => {
-  isAppMounted = true
   window.dispatchEvent(new CustomEvent(BEWLY_MOUNTED))
 
-  // ✅ 设置 IntersectionObserver 用于无限滚动底部检测（仅在首页且使用Bewly页面时）
-  // 避免在每次滚动时读取 scrollHeight/clientHeight
-  if (isHomePage() && !settings.value.useOriginalBilibiliHomepage) {
-    nextTick(() => {
-      if (!isAppMounted)
-        return
-
-      const viewport = scrollViewportRef.value
-      if (!viewport)
-        return
-
-      stopLoadMoreIntersectionObserver?.()
-      const { stop } = useIntersectionObserver(
-        loadMoreSentinelRef,
-        ([{ isIntersecting }]) => {
-          if (isIntersecting && !isHomeTabSwitching.value) {
-            handleThrottledReachBottom()
-          }
-        },
-        {
-          root: viewport,
-          rootMargin: '200px', // 提前 200px 触发加载
-          threshold: 0,
-        },
-      )
-      stopLoadMoreIntersectionObserver = stop
-    })
-  }
-
-  if (isHomePage()) {
-    focusScrollViewport()
-
-    // Windows/Linux: 监听 Home 键
-    stopHomeKeyStroke = onKeyStroke('Home', (e) => {
-      handleThrottledBackToTop()
-      focusScrollViewport({ force: true })
-      e.preventDefault()
-    })
-
-    // macOS: 使用原生事件监听 Command+↑ 组合键
-    document.addEventListener('keydown', handleMetaHomeKeydown)
-  }
-
-  document.addEventListener('scroll', handleDocumentScroll, { passive: true })
+  stopDocumentScrollSubscription = subscribeDocumentScroll(handleDocumentScrollFrame, 'read')
   // 刷新后停在半页时，首帧就要有正确的滚动状态（reachTop 与遮罩强度）
-  handleDocumentScroll()
+  handleDocumentScrollFrame(window.scrollY || 0)
   void promptSettingsMigrationIfNeeded()
 })
 
 function handleDockItemClick(dockItem: DockItem) {
+  // Bewly 页面关闭时直接跳转原站页面，不经过 iframe。
+  if (settings.value.useOriginalBilibiliHomepage) {
+    if (dockItem.openInNewTab) openLinkToNewTab(dockItem.url)
+    else location.href = dockItem.url
+    return
+  }
+
   // Opening in a new tab while still on the current tab doesn't require changing the `activatedPage`
   if (dockItem.openInNewTab) {
     openLinkToNewTab(`https://www.bilibili.com/?page=${dockItem.page}`)
-  }
-  else {
+  } else {
+    const previousPage = activatedPage.value
+    const hadPageViewOverride = pageViewOverride.value !== null
+    pageViewOverride.value = null
+
     if (dockItem.useOriginalBiliPage) {
       // It seem like the `activatedPage` watcher above will handle this, so no need to set iframePageURL.value here
       // iframePageURL.value = dockItem.url
       if (!isHomePage()) {
         location.href = `https://www.bilibili.com/?page=${dockItem.page}`
+        return
       }
-    }
-    else {
+    } else {
       if (isHomePage()) {
         changeActivatePage(dockItem.page)
-      }
-      else {
+      } else {
         location.href = `https://www.bilibili.com/?page=${dockItem.page}`
+        return
       }
     }
 
     // When not opened in a new tab, change the `activatedPage`
     activatedPage.value = dockItem.page
+    if (previousPage !== dockItem.page || hadPageViewOverride) syncNavigationUrl()
 
     // Clear search keyword and URL params when switching to/from search pages (only on homepage)
-    if (isHomePage() && !isSearchResultsPage()) {
-      // 从 SearchResults 返回 Search 页面时清理搜索参数
-      if (dockItem.page === AppPage.Search) {
-        topBarStore.searchKeyword = ''
-        clearSearchParamsFromUrl()
-      }
-      // 从 Search/SearchResults 切换到其他页面时清理搜索参数
-      else if (dockItem.page !== AppPage.SearchResults) {
-        topBarStore.searchKeyword = ''
-        clearSearchParamsFromUrl()
-      }
+    if (isHomePage() && !isSearchResultsPage() && dockItem.page !== AppPage.SearchResults) {
+      topBarStore.searchKeyword = ''
+      clearSearchParamsFromUrl()
     }
   }
 }
@@ -1470,10 +1952,8 @@ function changeActivatePage(pageName: AppPage) {
 
   if (activatedPage.value === pageName) {
     if (activatedPage.value !== AppPage.Search && activatedPage.value !== AppPage.SearchResults) {
-      if (scrollTop === 0)
-        handleThrottledPageRefresh()
-      else
-        handleThrottledBackToTop()
+      if (scrollTop <= SCROLL_TOP_EPSILON) handleThrottledPageRefresh()
+      else handleThrottledBackToTop()
     }
     return
   }
@@ -1483,111 +1963,86 @@ function changeActivatePage(pageName: AppPage) {
 function handleBackToTop(targetScrollTop = 0 as number) {
   const viewport = scrollViewportRef.value
   if (viewport) {
-    scrollToTop(viewport, targetScrollTop)
+    if (targetScrollTop === 0 && viewport.scrollTop <= SCROLL_TOP_EPSILON) {
+      if (viewport.scrollTop > 0) jumpScrollTo(viewport, 0)
+      syncReactiveScrollState(0)
+    } else {
+      scrollToTop(viewport, targetScrollTop)
+    }
     topBarRef.value?.toggleTopBarVisible(true)
   }
 
   iframePageRef.value?.handleBackToTop()
 }
 
-// 添加滚动结束检测
-let scrollEndTimer: ReturnType<typeof setTimeout> | null = null
+function handleScrollJump(targetScrollTop = 0 as number) {
+  const viewport = scrollViewportRef.value
+  if (viewport) {
+    jumpScrollTo(viewport, targetScrollTop)
+    topBarRef.value?.toggleTopBarVisible(true)
+  }
+}
+
+// 滚动状态合帧与停止检测（避免每帧重置 timer 与强制布局）
 let scrollStateTimer: ReturnType<typeof setTimeout> | null = null
-let lastScrollTop = 0
-let rafId: number | null = null
-let latestScrollTop = 0
+let lastScrollEventAt = 0
 
-function handleOsScroll(_instance: any, event: Event) {
-  // 从事件的 target 读取 scrollTop，避免调用 osInstance().elements() 触发强制布局
-  latestScrollTop = (event.target as HTMLElement | null)?.scrollTop ?? 0
+function scheduleScrollStateEnd() {
+  lastScrollEventAt = performance.now()
+  if (scrollStateTimer !== null) return
 
-  // 如果已经有 RAF 在等待，跳过本次滚动事件
-  if (rafId !== null)
-    return
+  const checkScrollEnd = () => {
+    const elapsed = performance.now() - lastScrollEventAt
+    if (elapsed >= 150) {
+      scrollStateTimer = null
+      if (scrollingEmitted) {
+        emitter.emit(OVERLAY_SCROLL_STATE_CHANGE, false)
+        scrollingEmitted = false
+      }
+      return
+    }
+    scrollStateTimer = setTimeout(checkScrollEnd, Math.max(16, 150 - elapsed))
+  }
+  scrollStateTimer = setTimeout(checkScrollEnd, 150)
+}
 
-  // 只在滚动开始时发出一次信号（避免额外的响应式开销）
+function handleUnifiedBewlyScrollFrame(frameScrollTop: number) {
   if (!scrollingEmitted) {
     emitter.emit(OVERLAY_SCROLL_STATE_CHANGE, true)
     scrollingEmitted = true
   }
+  scheduleScrollStateEnd()
 
-  // 使用 RAF 将所有 DOM 读取合并到下一帧
-  rafId = requestAnimationFrame(() => {
-    const frameScrollTop = latestScrollTop
+  emitter.emit(OVERLAY_SCROLL_BAR_SCROLL, frameScrollTop)
 
-    emitter.emit(OVERLAY_SCROLL_BAR_SCROLL, frameScrollTop)
-    if (settings.value.enableTopBar && settings.value.useOriginalBilibiliTopBar)
-      setOriginalBilibiliTopBarScrolled(document, frameScrollTop > 0)
-
-    // 只在滚动距离超过阈值时更新状态
-    const scrollDelta = Math.abs(frameScrollTop - lastScrollTop)
-    if (scrollDelta > 50) {
-      lastScrollTop = frameScrollTop
+  if (isOriginalTopBarActive.value) {
+    const scrolled = frameScrollTop > 0
+    if (lastOriginalTopBarScrolled !== scrolled) {
+      lastOriginalTopBarScrolled = scrolled
+      setOriginalBilibiliTopBarScrolled(document, scrolled)
     }
+  }
 
-    scrollTop.value = frameScrollTop
-    reachTop.value = frameScrollTop === 0
+  const scrolledDown = frameScrollTop > lastBewlyScrollTop
+  lastBewlyScrollTop = frameScrollTop
+  if (scrolledDown && isLoadMoreSentinelIntersecting && !isHomeTabSwitching.value) {
+    handleThrottledReachBottom()
+  }
 
-    // IntersectionObserver 只在相交状态变化时回调，dock 切页等时机可能丢失边缘事件
-    // （如切走时哨兵处于相交中，切回后状态未发生跳变），滚动时按几何位置兜底触发
-    const viewportEl = scrollViewportRef.value
-    const sentinelEl = loadMoreSentinelRef.value
-    if (viewportEl && sentinelEl && !isHomeTabSwitching.value) {
-      const viewportRect = viewportEl.getBoundingClientRect()
-      const sentinelRect = sentinelEl.getBoundingClientRect()
-      if (sentinelRect.top <= viewportRect.bottom + 200 && sentinelRect.bottom >= viewportRect.top)
-        handleThrottledReachBottom()
-    }
-
-    // 清除之前的滚动结束定时器
-    if (scrollEndTimer) {
-      clearTimeout(scrollEndTimer)
-    }
-
-    // 清除之前的滚动状态定时器
-    if (scrollStateTimer) {
-      clearTimeout(scrollStateTimer)
-    }
-
-    // 设置滚动状态结束检测，150ms后发出滚动结束信号
-    scrollStateTimer = setTimeout(() => {
-      emitter.emit(OVERLAY_SCROLL_STATE_CHANGE, false)
-      scrollingEmitted = false
-    }, 150)
-
-    // ✅ 简化滚动结束检测：移除 DOM 读取，IntersectionObserver 会处理底部检测
-    scrollEndTimer = setTimeout(() => {
-      // IntersectionObserver 会处理底部触发，这里只保留定时器结构以备将来扩展
-    }, 150)
-
-    rafId = null
-  })
-}
-
-function handleNativeScroll(event: Event) {
-  handleOsScroll(null, event)
+  syncReactiveScrollState(frameScrollTop)
 }
 
 onUnmounted(() => {
-  isAppMounted = false
-  stopHomeKeyStroke?.()
-  stopHomeKeyStroke = null
   stopLoadMoreIntersectionObserver?.()
   stopLoadMoreIntersectionObserver = null
-  document.removeEventListener('keydown', handleMetaHomeKeydown)
-  document.removeEventListener('scroll', handleDocumentScroll)
+  isLoadMoreSentinelIntersecting = false
+  stopDocumentScrollSubscription?.()
+  stopDocumentScrollSubscription = null
+  document.documentElement.classList.remove('bewly-scroll-locked', 'bewly-iframe-page-active')
 
-  if (rafId !== null) {
-    cancelAnimationFrame(rafId)
-    rafId = null
-  }
   if (scrollStateTimer) {
     clearTimeout(scrollStateTimer)
     scrollStateTimer = null
-  }
-  if (scrollEndTimer) {
-    clearTimeout(scrollEndTimer)
-    scrollEndTimer = null
   }
   if (scrollingEmitted) {
     emitter.emit(OVERLAY_SCROLL_STATE_CHANGE, false)
@@ -1597,7 +2052,9 @@ onUnmounted(() => {
 
 function openIframeDrawer(url: string) {
   const isSameOrigin = (origin: URL, destination: URL) =>
-    origin.protocol === destination.protocol && origin.host === destination.host && origin.port === destination.port
+    origin.protocol === destination.protocol &&
+    origin.host === destination.host &&
+    origin.port === destination.port
 
   const currentUrl = new URL(location.href)
   const destination = new URL(url)
@@ -1607,8 +2064,7 @@ function openIframeDrawer(url: string) {
       openLinkToNewTab(url)
       return
     }
-  }
-  catch {
+  } catch {
     openLinkToNewTab(url)
     return
   }
@@ -1618,45 +2074,88 @@ function openIframeDrawer(url: string) {
   showIframeDrawer.value = true
 }
 
+function openVideoDialog(url: string) {
+  if (!canOpenInVideoDialog(url)) {
+    openLinkToNewTab(url)
+    return
+  }
+
+  videoDialog.value = { id: ++videoDialogId, url }
+}
+
 /**
  * Checks if the current viewport has a scrollbar.
  * @returns {Promise<boolean>} Returns true if the viewport has a scrollbar, false otherwise.
  */
 async function haveScrollbar() {
   await nextTick()
+  // Read after the browser has laid out the newly rendered cards; reading right
+  // after the Vue flush forced that layout synchronously after every page load.
+  // Hidden tabs do not run animation frames, so a timeout keeps loading going.
+  await new Promise<void>((resolve) => {
+    const fallback = window.setTimeout(resolve, 100)
+    requestAnimationFrame(() =>
+      setTimeout(() => {
+        window.clearTimeout(fallback)
+        resolve()
+      }, 0),
+    )
+  })
   const viewport = scrollViewportRef.value
-  if (!viewport)
-    return false
+  if (!viewport) return false
 
-  return viewport.scrollHeight > viewport.clientHeight
+  // 需将触底哨兵推出 IntersectionObserver 的 rootMargin 之外，避免首屏刚好略超一屏时
+  // 哨兵一直保持 isIntersecting=true 而不再触发后续加载（#1570）。
+  return viewport.scrollHeight > viewport.clientHeight + LOAD_MORE_SENTINEL_ROOT_MARGIN_PX
 }
 
 // In drawer/dialog video, watch btn className changed and post message to parent
-watchEffect(async (onCleanUp) => {
-  if (!isInIframe())
-    return null
+watchEffect((onCleanUp) => {
+  if (!isInIframe()) return
+  const playbackPage = isPlayerModePage(currentPageUrl.value)
 
-  const webFullscreenBtnSelector = '.bpx-player-ctrl-web, .bilibili-player-video-web-fullscreen, .squirtle-video-pagefullscreen'
+  const webFullscreenBtnSelector =
+    '.bpx-player-ctrl-web, .bilibili-player-video-web-fullscreen, .squirtle-video-pagefullscreen'
 
   function notifyDrawerPageFullscreen(el: HTMLElement) {
-    const entered = el.classList.contains('bpx-state-entered')
-      || !!document.querySelector('[data-screen="web"]')
+    const entered =
+      el.classList.contains('bpx-state-entered') || !!document.querySelector('[data-screen="web"]')
     parent.postMessage(entered ? DRAWER_VIDEO_ENTER_PAGE_FULL : DRAWER_VIDEO_EXIT_PAGE_FULL)
   }
 
   const observer = new MutationObserver(([{ target: el }]) => {
-    if (!(el instanceof HTMLElement))
-      return
+    if (!(el instanceof HTMLElement)) return
     notifyDrawerPageFullscreen(el)
   })
 
   const abort = new AbortController()
-  queryDomUntilFound(webFullscreenBtnSelector, 500, abort).then((openVideo2WebFullBtn) => {
-    if (!openVideo2WebFullBtn)
-      return
-    notifyDrawerPageFullscreen(openVideo2WebFullBtn)
-    observer.observe(openVideo2WebFullBtn, { attributes: true, attributeFilter: ['class'] })
-  })
+  let button: HTMLElement | null = null
+  let searching = false
+  async function discoverButton() {
+    if (searching || button?.isConnected) return
+    searching = true
+    button = await queryDomUntilFound(webFullscreenBtnSelector, 500, abort)
+    searching = false
+    if (!button || abort.signal.aborted) return
+    observer.disconnect()
+    notifyDrawerPageFullscreen(button)
+    observer.observe(button, { attributes: true, attributeFilter: ['class'] })
+  }
+
+  // 非播放页的 iframe 不持续查找按钮。嵌入播放器、延迟加载和换集由媒体事件补查。
+  const onMedia = (event: Event) => {
+    if (!(event.target instanceof HTMLVideoElement)) return
+    if (
+      playbackPage ||
+      event.target.closest('.bpx-player-container, .bilibili-player-video, .squirtle-video-area') ||
+      document.querySelector(webFullscreenBtnSelector)
+    )
+      void discoverButton()
+  }
+  for (const name of ['loadedmetadata', 'play']) {
+    document.addEventListener(name, onMedia, { capture: true, signal: abort.signal })
+  }
+  if (playbackPage || document.querySelector(webFullscreenBtnSelector)) void discoverButton()
 
   onCleanUp(() => {
     observer.disconnect()
@@ -1666,6 +2165,12 @@ watchEffect(async (onCleanUp) => {
 
 provide<BewlyAppProvider>('BEWLY_APP', {
   activatedPage,
+  isCurrentPageUsingOriginalBiliPage,
+  showBewlyPage,
+  pageWallpaperFailed,
+  homeSearchWallpaperFailed,
+  openBewlyPage,
+  clearPageViewOverride,
   homeActivatedPage,
   homeActivatedPageTouched,
   isHomeTabSwitching,
@@ -1675,18 +2180,20 @@ provide<BewlyAppProvider>('BEWLY_APP', {
   scrollTop,
   searchFocusOverlayActive,
   handleBackToTop,
+  handleScrollJump,
   handlePageRefresh,
+  refreshCurrentPage: handleThrottledPageRefresh,
   canRefreshHomeSubPage,
   handleReachBottom,
   handleUndoRefresh,
   handleForwardRefresh,
   undoForwardState,
   openIframeDrawer,
+  openVideoDialog,
   haveScrollbar,
   activeDrawer,
   setActiveDrawer,
-  pendingSettingsNavigation,
-  openSettings,
+  openSettings: openSettingsOverlay,
 })
 
 if (settings.value.cleanUrlArgument) {
@@ -1721,13 +2228,7 @@ if (settings.value.cleanUrlArgument) {
     'broadcast_type',
     'trackid',
   ])
-  const VIDEO_ONLY_PARAMS_TO_REMOVE = new Set([
-    'buvid',
-    'mid',
-    'spmid',
-    'timestamp',
-    'up_id',
-  ])
+  const VIDEO_ONLY_PARAMS_TO_REMOVE = new Set(['buvid', 'mid', 'spmid', 'timestamp', 'up_id'])
 
   let isCleaningUrl = false // 防止重复执行
   let cleanupTimer: ReturnType<typeof setTimeout> | null = null
@@ -1747,15 +2248,17 @@ if (settings.value.cleanUrlArgument) {
       let hasChanged = false
 
       for (const param of BASE_PARAMS_TO_REMOVE) {
-        if (param === 'tab' && getHomeTabParam(currentUrl))
-          continue
+        if (param === 'tab' && getHomeTabParam(currentUrl)) continue
         if (currentUrl.searchParams.has(param)) {
           currentUrl.searchParams.delete(param)
           hasChanged = true
         }
       }
       const hostname = currentUrl.hostname
-      if ((hostname === 'bilibili.com' || hostname.endsWith('.bilibili.com')) && currentUrl.pathname.startsWith('/video/')) {
+      if (
+        (hostname === 'bilibili.com' || hostname.endsWith('.bilibili.com')) &&
+        stripBilibiliLocalePathname(currentUrl.pathname).startsWith('/video/')
+      ) {
         for (const param of VIDEO_ONLY_PARAMS_TO_REMOVE) {
           if (currentUrl.searchParams.has(param)) {
             currentUrl.searchParams.delete(param)
@@ -1765,7 +2268,8 @@ if (settings.value.cleanUrlArgument) {
       }
 
       if (hasChanged) {
-        const newUrl = currentUrl.toString()
+        const newUrl = currentUrl
+          .toString()
           .replace(/([^:])\/\/(?!\/)/g, '$1/') // 只替换中间的双斜杠，不处理末尾的斜杠
           .replace(/%3D/gi, '=')
           .replace(/%26/g, '&')
@@ -1777,22 +2281,18 @@ if (settings.value.cleanUrlArgument) {
             lastCleanedUrl = window.location.href
           }
           isCleaningUrl = false
-          if (window.location.href !== newUrl)
-            scheduleCleanup()
+          if (window.location.href !== newUrl) scheduleCleanup()
         }
         // 使用 requestIdleCallback 来避免阻塞页面加载
         if (window.requestIdleCallback) {
           window.requestIdleCallback(applyCleanUrl)
-        }
-        else {
+        } else {
           setTimeout(applyCleanUrl, 0)
         }
-      }
-      else {
+      } else {
         isCleaningUrl = false
       }
-    }
-    catch (error) {
+    } catch (error) {
       console.warn('URL清理失败:', error)
       isCleaningUrl = false
     }
@@ -1813,22 +2313,19 @@ if (settings.value.cleanUrlArgument) {
   // 只在页面完全加载后执行清理
   if (document.readyState === 'complete') {
     scheduleCleanup(1000)
-  }
-  else {
+  } else {
     window.addEventListener('load', () => scheduleCleanup(1000), { once: true })
   }
 
   function syncUrlCleanupAfterNavigation() {
-    if (urlChangeSyncQueued)
-      return
+    if (urlChangeSyncQueued) return
 
     urlChangeSyncQueued = true
     // pushState/replaceState 通知在原生 history 方法执行前派发，等微任务
     // 再读取最终 URL，并合并同一轮中的重复路由事件。
     queueMicrotask(() => {
       urlChangeSyncQueued = false
-      if (window.location.href === lastCleanedUrl)
-        return
+      if (window.location.href === lastCleanedUrl) return
 
       lastCleanedUrl = window.location.href
       scheduleCleanup(2000)
@@ -1841,13 +2338,11 @@ if (settings.value.cleanUrlArgument) {
   useEventListener(window, 'hashchange', syncUrlCleanupAfterNavigation)
   useEventListener(window, 'pageshow', syncUrlCleanupAfterNavigation)
   useEventListener(document, 'visibilitychange', () => {
-    if (!document.hidden)
-      syncUrlCleanupAfterNavigation()
+    if (!document.hidden) syncUrlCleanupAfterNavigation()
   })
 
   onUnmounted(() => {
-    if (cleanupTimer)
-      clearTimeout(cleanupTimer)
+    if (cleanupTimer) clearTimeout(cleanupTimer)
   })
 }
 </script>
@@ -1858,8 +2353,14 @@ if (settings.value.cleanUrlArgument) {
     ref="mainAppRef"
     class="bewly-wrapper"
     :class="{
-      'dark': isDark,
-      'bewly-wrapper--viewport': isHomePage() && !settings.useOriginalBilibiliHomepage,
+      dark: isDark,
+      'bewly-wrapper--viewport':
+        !isInIframe() && isCurrentHomePage && !settings.useOriginalBilibiliHomepage,
+      [SELECTION_FALLBACK_CLASS]: !supportsHighlightInheritance(),
+    }"
+    :style="{
+      '--bew-page-scrollbar-gutter': `${pageScrollbarGutter}px`,
+      '--bew-page-scrollbar-size': `${pageScrollbarSize}px`,
     }"
     text="$bew-text-1"
     @pointerdown.capture="blockOriginalLayoutInteraction"
@@ -1870,18 +2371,24 @@ if (settings.value.cleanUrlArgument) {
     @scroll.capture.passive="scheduleLayoutEditTargetsRefresh"
   >
     <!-- Background -->
-    <template v-if="showBewlyPage">
-      <AppBackground :activated-page="activatedPage" @wallpaper-ready="pageWallpaperReady = $event" />
-    </template>
-
-    <!-- Settings -->
-    <KeepAlive>
-      <Settings
-        v-if="showSettings"
-        style="z-index: var(--bew-z-settings);"
-        @close="showSettings = false"
+    <div v-if="showBewlyPage && settings.enableBackground" class="bewly-page-background">
+      <AppBackground
+        :activated-page="activatedPage"
+        @wallpaper-ready="pageWallpaperReady = $event"
+        @wallpaper-failed="pageWallpaperFailed = $event"
       />
-    </KeepAlive>
+    </div>
+    <div
+      v-else-if="isVideoPageGlassStyleEnabled(currentPageUrl)"
+      v-show="!isBrowserFullscreen && !isWebFullscreen"
+      class="bewly-video-page-background"
+      :class="{
+        'bewly-video-page-background--widescreen': isWidescreenActive,
+        'bewly-video-page-background--overlay': settings.videoPageGlassStyleOverlay,
+      }"
+    >
+      <AppBackground :activated-page="AppPage.Home" />
+    </div>
 
     <Transition name="fade">
       <svg
@@ -1916,11 +2423,7 @@ if (settings.value.cleanUrlArgument) {
       </svg>
     </Transition>
 
-    <div
-      v-if="isLayoutEditing"
-      class="layout-edit-target-layer"
-      data-layout-edit-control
-    >
+    <div v-if="isLayoutEditing" class="layout-edit-target-layer" data-layout-edit-control>
       <button
         v-for="target in layoutEditTargets"
         v-show="!target.direct"
@@ -1939,25 +2442,52 @@ if (settings.value.cleanUrlArgument) {
       />
     </div>
 
+    <MomentsLayoutEditor
+      v-if="canArrangeMoments && arrangingMoments"
+      @close="arrangingMoments = false"
+      @save="exitLayoutEditMode"
+    />
     <div
-      v-if="isLayoutEditing"
+      v-if="isLayoutEditing && !momentsEditSettingsOpen"
       class="layout-edit-helper"
       :class="{ 'layout-edit-helper--dock-left': settings.dockPosition === 'left' }"
       data-layout-edit-control
     >
       <div
-        v-if="isLayoutEditing || showLayoutEditPageModeAction || showLayoutEditSearchResultsAction || layoutEditGridActionKind || layoutEditDockVisible || layoutEditContextActions.length"
+        v-if="
+          isLayoutEditing ||
+          showLayoutEditPageModeAction ||
+          showLayoutEditSearchResultsAction ||
+          layoutEditGridActionKind ||
+          layoutEditDockVisible ||
+          layoutEditContextActions.length
+        "
         class="layout-edit-quick-actions"
       >
         <button
+          v-if="canArrangeMoments"
+          type="button"
+          class="layout-edit-quick-action"
+          aria-haspopup="dialog"
+          @click="arrangingMoments = true"
+        >
+          <Icon icon="mingcute:layout-grid-line" aria-hidden="true" />
+          <span>{{ $t('layout_editor.moments_arrange') }}</span>
+        </button>
+        <button
+          v-if="settings.enableTopBarModule"
           type="button"
           class="layout-edit-quick-action"
           @click="openLayoutEditTopBarModeSettings"
         >
           <Icon icon="mingcute:transfer-3-line" aria-hidden="true" />
-          <span>{{ $t(settings.useOriginalBilibiliTopBar
-            ? 'layout_editor.switch_to_bewly_topbar'
-            : 'layout_editor.switch_to_original_topbar') }}</span>
+          <span>{{
+            $t(
+              settings.useOriginalBilibiliTopBar
+                ? 'layout_editor.switch_to_bewly_topbar'
+                : 'layout_editor.switch_to_original_topbar',
+            )
+          }}</span>
         </button>
         <button
           v-if="showLayoutEditPageModeAction"
@@ -1966,9 +2496,13 @@ if (settings.value.cleanUrlArgument) {
           @click="openLayoutEditPageModeSettings"
         >
           <Icon icon="mingcute:transfer-3-line" aria-hidden="true" />
-          <span>{{ $t(layoutEditDockPageConfig?.useOriginalBiliPage
-            ? 'layout_editor.switch_to_plugin_page'
-            : 'layout_editor.switch_to_bilibili_page') }}</span>
+          <span>{{
+            $t(
+              isCurrentPageUsingOriginalBiliPage
+                ? 'layout_editor.switch_to_plugin_page'
+                : 'layout_editor.switch_to_bilibili_page',
+            )
+          }}</span>
         </button>
         <button
           v-for="action in layoutEditContextActions"
@@ -2005,9 +2539,13 @@ if (settings.value.cleanUrlArgument) {
           @click="openLayoutEditGridSettings"
         >
           <Icon icon="mingcute:layout-grid-line" aria-hidden="true" />
-          <span>{{ $t(layoutEditGridActionKind === 'moments'
-            ? 'layout_editor.adjust_moments_grid_columns'
-            : 'layout_editor.adjust_video_grid_columns') }}</span>
+          <span>{{
+            $t(
+              layoutEditGridActionKind === 'moments'
+                ? 'layout_editor.adjust_moments_grid_columns'
+                : 'layout_editor.adjust_video_grid_columns',
+            )
+          }}</span>
         </button>
       </div>
 
@@ -2017,20 +2555,22 @@ if (settings.value.cleanUrlArgument) {
       </div>
     </div>
 
-    <!-- Dock & RightSideButtons -->
+    <!-- Dock & RightSideButtons（保持 absolute 且不设默认 z-index，避免形成 0 级层叠上下文导致 Dock/SideBar 被后续页面容器遮挡） -->
     <div
-      v-if="!isInIframe()"
+      v-if="!isInIframe() && (showDock || showSideBar)"
       class="dock-sidebar-host"
-      :class="{ 'dock-sidebar-host--editing': isLayoutEditing }"
-      pos="absolute top-0 left-0" w-full h-full overflow-hidden
-      pointer-events-none
-      :style="{
-        opacity: hideUIForIframePhotoViewer ? 0 : 1,
-        transition: 'opacity 0.2s ease',
+      :class="{
+        'dock-sidebar-host--editing': isLayoutEditing,
+        'dock-sidebar-host--photo-viewer-hidden': hideUIForIframePhotoViewer,
       }"
+      pos="absolute top-0 left-0"
+      w-full
+      h-100dvh
+      overflow-hidden
+      pointer-events-none
     >
       <Dock
-        v-if="!settings.useOriginalBilibiliHomepage && (settings.alwaysUseDock || (showBewlyPage || iframePageURL))"
+        v-if="showDock"
         pointer-events-auto
         :activated-page="activatedPage"
         @refresh="handleThrottledPageRefresh"
@@ -2039,10 +2579,7 @@ if (settings.value.cleanUrlArgument) {
         @back-to-top="handleThrottledBackToTop"
         @dock-item-click="handleDockItemClick"
       />
-      <SideBar
-        v-else
-        pointer-events-auto
-      />
+      <SideBar v-else-if="showSideBar" pointer-events-auto />
     </div>
 
     <!-- TopBar -->
@@ -2052,59 +2589,59 @@ if (settings.value.cleanUrlArgument) {
       :class="{
         'top-bar-host--behind-search-overlay': searchFocusOverlayActive,
         'top-bar-host--editing': isLayoutEditing,
+        'top-bar-host--photo-viewer-hidden': hideUIForIframePhotoViewer,
       }"
-      m-auto max-w="$bew-page-max-width"
-      :style="{
-        opacity: hideUIForIframePhotoViewer ? 0 : 1,
-        pointerEvents: hideUIForIframePhotoViewer ? 'none' : 'auto',
-        transition: 'opacity 0.2s ease',
-      }"
+      m-auto
+      max-w="$bew-page-max-width"
     >
-      <TopBar
-        class="top-bar-layer"
-        pos="top-0 left-0" w-full
-      />
+      <TopBar class="top-bar-layer" pos="top-0 left-0" w-full />
     </div>
 
     <TopBarModeSwitcher
-      v-if="isInIframe()
-        && settings.enableTopBar
-        && settings.useOriginalBilibiliTopBar
-        && isComponentVisible('topBarSwitcher')"
+      v-if="isInIframe() && isOriginalTopBarActive && isComponentVisible('topBarSwitcher')"
       native
     />
 
-    <div
-      v-if="!settings.useOriginalBilibiliHomepage"
-      pos="absolute top-0 left-0" w-full h-full
-      :style="{
-        height: showBewlyPage || iframePageURL ? '100dvh' : '0',
-      }"
-    >
+    <div v-if="!settings.useOriginalBilibiliHomepage" class="bewly-page-shell">
       <Transition name="fade">
         <template v-if="showBewlyPage">
           <div
-            ref="scrollViewportRef"
             class="bewly-scroll-viewport bew-page-controls"
-            :class="{ 'bew-page-controls--blend': useBlendedPageControls }"
-            :style="{ '--bew-control-wallpaper-mask': pageControlWallpaperMask }"
-            h-inherit of-y-auto of-x-hidden
-            tabindex="-1"
-            style="overscroll-behavior: contain;"
-            @scroll.passive="handleNativeScroll"
+            :class="{
+              'bew-page-controls--blend': useBlendedPageControls,
+            }"
+            :style="{
+              '--bew-control-wallpaper-mask': pageControlWallpaperMask,
+            }"
             @mousedown.self="handlePageBackgroundMouseDown"
           >
-            <main m-auto max-w="$bew-page-max-width" @mousedown.self="handlePageBackgroundMouseDown">
+            <main
+              m-auto
+              max-w="$bew-page-max-width"
+              @mousedown.self="handlePageBackgroundMouseDown"
+            >
               <div
-                p="t-[calc(var(--bew-top-bar-height)+10px)]" m-auto
+                p="t-[calc(var(--bew-top-bar-height)+10px)]"
+                m-auto
                 w="lg:[calc(100%-200px)] [calc(100%-150px)]"
-                :style="settings.enableTopBar && settings.useOriginalBilibiliTopBar && !reachTop
-                  ? { paddingTop: 'calc(var(--bew-top-bar-height) + 120px)' }
-                  : undefined"
+                :style="
+                  isOriginalTopBarActive && !reachTop
+                    ? { paddingTop: 'calc(var(--bew-top-bar-height) + 120px)' }
+                    : undefined
+                "
                 @mousedown.self="handlePageBackgroundMouseDown"
               >
                 <Transition name="page-fade">
-                  <Component :is="pages[activatedPage]" :key="activatedPage" />
+                  <Component
+                    :is="pages[activatedPage]"
+                    :key="activatedPage"
+                    @vue:mounted="handlePageComponentMounted(activatedPage)"
+                    v-on="
+                      activatedPage === AppPage.Home
+                        ? { homepageReady: () => emit('homepageReady') }
+                        : {}
+                    "
+                  />
                 </Transition>
 
                 <!-- ✅ IntersectionObserver 哨兵：用于检测滚动到底部，避免在 RAF 中读取 scrollHeight -->
@@ -2116,7 +2653,15 @@ if (settings.value.cleanUrlArgument) {
       </Transition>
 
       <Transition v-if="!showBewlyPage && iframePageURL && !isInIframe()" name="fade">
-        <IframePage ref="iframePageRef" :url="iframePageURL" @scroll="topBarRef?.handleScroll($event)" />
+        <div class="bewly-iframe-page-host">
+          <IframePage
+            ref="iframePageRef"
+            :url="iframePageURL"
+            @vue:mounted="emit('homepageReady')"
+            @scroll="topBarRef?.handleScroll($event)"
+            @scrollbar-gutter="iframeScrollbarGutter = $event"
+          />
+        </div>
       </Transition>
     </div>
 
@@ -2126,67 +2671,49 @@ if (settings.value.cleanUrlArgument) {
       @close="showIframeDrawer = false"
     />
 
-    <!-- Static confirm overlay: no Transition/Teleport (see finishConfirmDialog). -->
-    <div
+    <VideoDialog
+      v-if="videoDialog"
+      :key="videoDialog.id"
+      :url="videoDialog.url"
+      @close="videoDialog = null"
+    />
+
+    <ApiErrorDetailsDialog
+      v-if="activeApiErrorSource"
+      :source="activeApiErrorSource"
+      @close="activeApiErrorSource = null"
+    />
+
+    <Transition
+      name="modal"
+      @before-enter="handleSettingsOverlayBeforeEnter"
+      @after-leave="handleSettingsOverlayAfterLeave"
+    >
+      <KeepAlive>
+        <SettingsOverlay
+          v-if="settingsOverlayVisible"
+          style="z-index: var(--bew-z-settings)"
+          :page-url="currentPageUrl"
+          :pending-navigation="settingsOverlayTarget"
+          @update:pending-navigation="settingsOverlayTarget = $event"
+          @close="settingsOverlayVisible = false"
+        />
+      </KeepAlive>
+    </Transition>
+
+    <!-- Static confirm overlay: no Transition/Teleport (see useConfirmDialogHost). -->
+    <ConfirmDialogOverlay
       v-if="activeConfirmDialog"
       :key="activeConfirmDialog.id"
-      class="bew-confirm-dialog"
-      role="alertdialog"
-      aria-modal="true"
-      :aria-label="$t('common.operation.confirm')"
-    >
-      <div class="bew-confirm-dialog__backdrop" @click="finishConfirmDialog(false)" />
-      <div class="bew-confirm-dialog__panel" :style="confirmDialogPanelStyle">
-        <header class="bew-confirm-dialog__header">
-          <p class="bew-confirm-dialog__title">
-            {{ activeConfirmDialog.title || $t('common.operation.confirm') }}
-          </p>
-          <button
-            type="button"
-            class="bew-confirm-dialog__close"
-            :aria-label="$t('common.operation.cancel')"
-            @click="finishConfirmDialog(false)"
-          >
-            <div i-ic-baseline-clear />
-          </button>
-        </header>
-        <div class="bew-confirm-dialog__body">
-          <p class="bew-confirm-dialog__message">
-            {{ activeConfirmDialog.message }}
-          </p>
-          <div
-            v-if="activeConfirmDialog.toggleFields?.length"
-            class="bew-confirm-dialog__fields"
-          >
-            <div
-              v-for="field in activeConfirmDialog.toggleFields"
-              :key="field.id"
-              class="bew-confirm-dialog__field"
-            >
-              <span class="bew-confirm-dialog__field-label">{{ field.label }}</span>
-              <Radio
-                v-model="field.value"
-                :label="field.value ? field.enabledLabel : field.disabledLabel"
-              />
-            </div>
-          </div>
-        </div>
-        <footer class="bew-confirm-dialog__footer">
-          <Button type="tertiary" @click="finishConfirmDialog(true)">
-            {{ activeConfirmDialog.confirmLabel || $t('common.operation.confirm') }}
-          </Button>
-          <Button type="primary" @click="finishConfirmDialog(false)">
-            {{ $t('common.operation.cancel') }}
-          </Button>
-        </footer>
-      </div>
-    </div>
+      :request="activeConfirmDialog"
+      @finish="finishConfirmDialog"
+    />
   </div>
 </template>
 
 <style lang="scss" scoped>
 .top-bar-layer {
-  z-index: 1001;
+  z-index: var(--bew-z-top-bar);
 }
 
 .layout-edit-backdrop {
@@ -2316,20 +2843,22 @@ if (settings.value.cleanUrlArgument) {
   pointer-events: auto !important;
 }
 
-.dock-sidebar-host--editing :deep([data-layout-edit-target="dock-component"][data-layout-edit-active="true"]) {
+.dock-sidebar-host--editing
+  :deep([data-layout-edit-target='dock-component'][data-layout-edit-active='true']) {
   outline: 1px solid var(--bew-theme-color);
   outline-offset: 3px;
   border-radius: var(--bew-interactive-radius);
 }
 
-.top-bar-host--editing :deep([data-layout-edit-target="topbar-component"][data-layout-edit-active="true"]) {
+.top-bar-host--editing
+  :deep([data-layout-edit-target='topbar-component'][data-layout-edit-active='true']) {
   outline: 1px solid var(--bew-theme-color);
   outline-offset: -1px;
   box-shadow: inset 0 0 0 1px var(--bew-theme-color-20);
 }
 
-.dock-sidebar-host--editing :deep([data-layout-edit-target]:not([data-layout-edit-active="true"])),
-.top-bar-host--editing :deep([data-layout-edit-target]:not([data-layout-edit-active="true"])) {
+.dock-sidebar-host--editing :deep([data-layout-edit-target]:not([data-layout-edit-active='true'])),
+.top-bar-host--editing :deep([data-layout-edit-target]:not([data-layout-edit-active='true'])) {
   opacity: 0.12 !important;
 }
 
@@ -2341,148 +2870,91 @@ if (settings.value.cleanUrlArgument) {
   z-index: 10001;
 }
 
-.bew-confirm-dialog {
-  position: fixed;
-  inset: 0;
-  z-index: var(--bew-z-confirm-dialog);
-  pointer-events: auto;
-}
-
-.bew-confirm-dialog__backdrop {
-  position: absolute;
-  inset: 0;
-  background: rgb(0 0 0 / 40%);
-}
-
-.bew-confirm-dialog__panel {
-  position: absolute;
-  top: 50%;
-  left: 50%;
-  display: flex;
-  flex-direction: column;
-  width: 420px;
-  max-width: calc(100vw - 32px);
-  overflow: hidden;
-  border: 1px solid var(--bew-border-color);
-  border-radius: var(--bew-modal-radius);
-  box-shadow: var(--bew-shadow-4), var(--bew-shadow-edge-glow-2);
-  transform: translate(-50%, -50%);
-}
-
-.bew-confirm-dialog__header {
-  display: flex;
-  gap: var(--bew-space-4);
-  align-items: center;
-  justify-content: space-between;
-  min-height: 70px;
-  padding: 0 var(--bew-space-8);
-}
-
-.bew-confirm-dialog__title {
-  margin: 0;
-  font-size: var(--bew-font-size-title);
-  font-weight: var(--bew-font-weight-semibold);
-  line-height: var(--bew-line-height-title);
-}
-
-.bew-confirm-dialog__close {
-  display: flex;
-  flex-shrink: 0;
-  align-items: center;
-  justify-content: center;
-  width: 32px;
-  height: 32px;
-  padding: 0;
-  appearance: none;
-  color: inherit;
-  cursor: pointer;
-  background: var(--bew-elevated);
-  border: 1px solid var(--bew-border-color);
-  border-radius: var(--bew-interactive-radius);
-  box-shadow: var(--bew-shadow-edge-glow-1), var(--bew-shadow-2);
-
-  &:hover {
-    color: var(--bew-theme-color);
-    background: var(--bew-theme-color-30);
-  }
-
-  &:focus-visible {
-    outline: 2px solid var(--bew-theme-color-40);
-    outline-offset: var(--bew-space-0-5);
-  }
-}
-
-.bew-confirm-dialog__body {
-  max-height: min(60vh, 480px);
-  padding: var(--bew-space-2) var(--bew-space-8) var(--bew-space-2);
-  overflow-y: auto;
-  overscroll-behavior: contain;
-}
-
-.bew-confirm-dialog__message {
-  margin: 0;
-  color: var(--bew-text-1);
-  font-size: var(--bew-font-size-body);
-  font-weight: var(--bew-font-weight-regular);
-  line-height: var(--bew-line-height-body);
-  white-space: pre-line;
-}
-
-.bew-confirm-dialog__fields {
-  display: flex;
-  flex-direction: column;
-  gap: var(--bew-space-2);
-  margin-top: var(--bew-space-4);
-}
-
-.bew-confirm-dialog__field {
-  display: flex;
-  min-height: 48px;
-  gap: var(--bew-space-4);
-  align-items: center;
-  justify-content: space-between;
-  padding: var(--bew-space-2) var(--bew-space-3);
-  background: var(--bew-fill-1);
-  border: 1px solid var(--bew-border-color);
-  border-radius: var(--bew-interactive-radius);
-}
-
-.bew-confirm-dialog__field-label {
-  color: var(--bew-text-1);
-  font-size: var(--bew-font-size-control);
-  font-weight: var(--bew-font-weight-semibold);
-  line-height: var(--bew-line-height-control);
-}
-
-.bew-confirm-dialog__footer {
-  display: flex;
-  gap: var(--bew-space-2);
-  justify-content: flex-end;
-  padding: var(--bew-space-2) var(--bew-space-8) var(--bew-space-6);
-}
-
 .top-bar-host--behind-search-overlay {
   position: relative;
   z-index: 0;
 }
 
-.bewly-wrapper {
-  // To fix the filter used in `.bewly-wrapper` that cause the positions of elements become discorded.
-  > * > * {
-    filter: var(--bew-filter-force-dark);
+// #bewly 不形成层叠上下文，负层级可排到原生页面内容（z-index: auto）与环境光（z-index: -1）之后；
+// Bewly 宽屏根节点为 z-index: 1000，此时背景层升至 999 以遮住底层未搬移的原站残余节点。
+.bewly-video-page-background {
+  position: fixed;
+  inset: 0;
+  z-index: -2;
+  pointer-events: none;
+
+  &--widescreen {
+    z-index: 999;
   }
+
+  &--overlay::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background: color-mix(
+      in oklab,
+      var(--bew-bg) calc(var(--bew-content-opacity) * 74%),
+      transparent
+    );
+    -webkit-backdrop-filter: var(--bew-filter-glass-2);
+    backdrop-filter: var(--bew-filter-glass-2);
+  }
+}
+
+.bewly-page-background {
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  overflow: hidden;
+  isolation: isolate;
 }
 
 .bewly-wrapper--viewport {
   position: relative;
+  isolation: isolate;
   width: 100%;
   min-width: 0;
-  height: 100%;
-  overflow: hidden;
+  min-height: 100dvh;
+}
+
+.bewly-page-shell {
+  position: relative;
+  width: 100%;
+  min-width: 0;
+}
+
+.bewly-iframe-page-host {
+  position: fixed;
+  inset: 0;
+  z-index: 1;
+  width: 100%;
+  height: 100dvh;
+}
+
+.dock-sidebar-host {
+  opacity: var(--bew-native-photo-viewer-chrome-opacity, 1);
+  transition: opacity 0.2s ease;
+
+  &.dock-sidebar-host--photo-viewer-hidden {
+    opacity: 0;
+  }
+}
+
+.top-bar-host {
+  opacity: var(--bew-native-photo-viewer-chrome-opacity, 1);
+  pointer-events: var(--bew-native-photo-viewer-chrome-pointer-events, auto);
+  transition: opacity 0.2s ease;
+
+  &.top-bar-host--photo-viewer-hidden {
+    opacity: 0;
+    pointer-events: none;
+  }
 }
 
 .bewly-scroll-viewport {
+  position: relative;
+  min-height: 100dvh;
   outline: none;
-  scrollbar-gutter: stable;
 }
 </style>

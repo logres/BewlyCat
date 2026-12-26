@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import { useI18n } from 'vue-i18n'
 
 import {
+  getMomentImageGridColumns,
   getMomentOriginalImageUrl,
   getMomentThumbnailUrl,
 } from './utils'
@@ -18,7 +20,10 @@ const emit = defineEmits<{
   preview: [urls: string[], index: number, trigger: HTMLElement | null]
 }>()
 
-const previewUrls = computed(() => images.map(url => getMomentOriginalImageUrl(url)))
+const { t } = useI18n()
+
+const previewUrls = computed(() => images.map((url) => getMomentOriginalImageUrl(url)))
+const isTwoColumns = computed(() => getMomentImageGridColumns(images.length) === 2)
 
 function handlePreview(event: MouseEvent, index: number) {
   event.preventDefault()
@@ -28,14 +33,14 @@ function handlePreview(event: MouseEvent, index: number) {
 }
 
 function handleCoverLoad(event: Event, index: number) {
-  if (index === 0)
-    emit('coverLoad', event)
+  if (index === 0) emit('coverLoad', event)
 }
 </script>
 
 <template>
   <div
     class="moment-image-grid"
+    :class="{ 'moment-image-grid--two-columns': isTwoColumns }"
     role="region"
     :aria-label="altPrefix"
   >
@@ -44,7 +49,7 @@ function handleCoverLoad(event: Event, index: number) {
       :key="`${image}-${imageIndex}`"
       type="button"
       class="moment-image-grid__item"
-      :aria-label="`查看 ${altPrefix} ${imageIndex + 1}`"
+      :aria-label="t('moment_card.view_image', { images: altPrefix, index: imageIndex + 1 })"
       @click="handlePreview($event, imageIndex)"
     >
       <img
@@ -55,7 +60,7 @@ function handleCoverLoad(event: Event, index: number) {
         :fetchpriority="imageIndex < 3 ? 'auto' : 'low'"
         decoding="async"
         @load="handleCoverLoad($event, imageIndex)"
-      >
+      />
     </button>
 
     <slot />
@@ -69,6 +74,12 @@ function handleCoverLoad(event: Event, index: number) {
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: var(--bew-space-2);
   min-width: 0;
+}
+
+/* 2 张、4 张（田字）：两列，单元格与三列宫格同尺寸 */
+.moment-image-grid--two-columns {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  width: calc((100% - var(--bew-space-2) * 2) / 3 * 2 + var(--bew-space-2));
 }
 
 .moment-image-grid__item {
@@ -92,7 +103,6 @@ function handleCoverLoad(event: Event, index: number) {
   object-fit: cover;
   object-position: center;
   user-select: none;
-  -webkit-user-drag: none;
 }
 
 .moment-image-grid__item:focus-visible {

@@ -5,6 +5,7 @@ import { useToast } from 'vue-toastification'
 
 import AppAuthorizationDialog from '~/components/AppAuthorizationDialog.vue'
 import VideoCardGrid from '~/components/VideoCardGrid.vue'
+import { createApiErrorToastContent } from '~/composables/useApiErrorDetails'
 import { UndoForwardState, useBewlyApp } from '~/composables/useAppProvider'
 import { FilterType, useFilter } from '~/composables/useFilter'
 import { useHomeTabState } from '~/composables/useHomeTabState'
@@ -17,11 +18,29 @@ import type { forYouResult, Item as VideoItem } from '~/models/video/forYou'
 import type { AppVideoElement, VideoCardDisplayData, VideoElement } from '~/stores/forYouStore'
 import { useForYouStore } from '~/stores/forYouStore'
 import api from '~/utils/api'
-import { ensureFreshAppAccessToken, TVAppKey } from '~/utils/authProvider'
+import type { ApiErrorReportSource } from '~/utils/apiDiagnostics'
+import { recordPageApiFailure } from '~/utils/apiDiagnostics'
+import {
+  getRecommendationFilterDiagnostics,
+  getRecommendationSettingsDiagnostics,
+} from '~/utils/apiDiagnosticSettings'
+import { ensureFreshAppAccessToken, requestAppClient } from '~/utils/authProvider'
 import { isBilibiliRiskControl } from '~/utils/bilibiliApiError'
+import { av2bv } from '~/utils/bvid'
 import { decodeHtmlEntities } from '~/utils/htmlDecode'
-import { getCookie } from '~/utils/main'
+import { getCookie, jumpScrollTo } from '~/utils/main'
+import type { RequestFailure } from '~/utils/requestFailure'
+import {
+  classifyRequestFailure,
+  getRequestFailure,
+  pickRequestFailure,
+  RequestFailureError,
+} from '~/utils/requestFailure'
 import { isVerticalVideo } from '~/utils/uriParse'
+
+import { isWithinHomeContentStart } from '../homeScroll'
+import ImmersiveFeed from './ImmersiveFeed/ImmersiveFeed.vue'
+import type { ImmersiveFeedItem } from './ImmersiveFeed/types'
 
 const { gridLayout } = defineProps<{
   gridLayout: GridLayoutType
@@ -37,7 +56,8 @@ const { t } = useI18n()
 const forYouStore = useForYouStore()
 const tabState = useHomeTabState()
 
-const filterFunc = useFilter(
+const { filter: filterFunc, activeFilters: webFilters } = useFilter(
+  'web',
   ['is_followed'],
   [
     FilterType.duration,
@@ -59,7 +79,8 @@ const filterFunc = useFilter(
   ],
 )
 
-const appFilterFunc = useFilter(
+const { filter: appFilterFunc, activeFilters: appFilters } = useFilter(
+  'app',
   ['bottom_rcmd_reason'],
   [
     FilterType.filterOutVerticalVideos,
@@ -74,18 +95,34 @@ const appFilterFunc = useFilter(
     ['player_args', 'duration'],
     ['cover_left_text_1'],
     ['title'],
-    ['mask', 'avatar', 'text'],
-    ['mask', 'avatar', 'up_id'],
+    // HD 接口没有 mask.avatar，UP 主信息在归一化后统一放在 args 中
+    ['args', 'up_name'],
+    ['args', 'up_id'],
   ],
 )
 
-const { handleReachBottom, handlePageRefresh, haveScrollbar, undoForwardState, handleUndoRefresh, handleForwardRefresh, handleBackToTop, scrollViewportRef } = useBewlyApp()
+const {
+  handleReachBottom,
+  handlePageRefresh,
+  haveScrollbar,
+  undoForwardState,
+  handleUndoRefresh,
+  handleForwardRefresh,
+  handleBackToTop,
+  scrollViewportRef,
+} = useBewlyApp()
 
-// 先声明数据变量
-const videoList = tabState.ref<VideoElement[]>('videoList', [])
-const appVideoList = tabState.ref<AppVideoElement[]>('appVideoList', [])
+// 先声明数据变量（列表项内部只读不原地修改，使用 shallowRef 避免数百条原始响应对象被深层 Proxy 包装）
+const videoList = tabState.shallowRef<VideoElement[]>('videoList', [])
+const appVideoList = tabState.shallowRef<AppVideoElement[]>('appVideoList', [])
 
 const isWebRecommendationMode = computed(() => settings.value.recommendationMode !== 'app')
+// App 推荐的单列 / 双列返回不同卡片，切换任一都需要重新加载推荐流
+const recommendationFeedKey = computed(() =>
+  settings.value.recommendationMode === 'app'
+    ? `app:${settings.value.appRecommendationColumn}`
+    : settings.value.recommendationMode,
+)
 let requestVersion = 0
 type WebRecommendRequestType = 'refresh' | 'loadMore'
 type WebRecommendationIdentity = 'web' | 'webNoCookie'
@@ -131,14 +168,13 @@ function logRecommendRequestFailure(
 }
 
 function getRecommendErrorLogDetails(error: unknown): Record<string, unknown> {
-  const errorRecord = error && typeof error === 'object'
-    ? error as Record<string, unknown>
-    : undefined
+  const errorRecord =
+    error && typeof error === 'object' ? (error as Record<string, unknown>) : undefined
 
   return {
     error,
     name: error instanceof Error ? error.name : errorRecord?.name,
-    message: error instanceof Error ? error.message : errorRecord?.message ?? String(error),
+    message: error instanceof Error ? error.message : (errorRecord?.message ?? String(error)),
     code: errorRecord?.code,
     isRiskControl: errorRecord?.isRiskControl,
     originalError: errorRecord?.originalError,
@@ -150,8 +186,28 @@ const currentVideoList = computed(() =>
   isWebRecommendationMode.value ? videoList.value : appVideoList.value,
 )
 
+// 沉浸式模式直接消费当前推荐流：只保留普通视频卡片，番剧等无法用 MP4 取流的卡片跳过
+const isImmersiveModeOpen = ref<boolean>(false)
+const immersiveInitialKey = ref<string>()
+const forYouRootRef = ref<HTMLElement | null>(null)
+const immersiveItems = computed<ImmersiveFeedItem[]>(() => {
+  const seen = new Set<string>()
+  const items: ImmersiveFeedItem[] = []
+  for (const element of currentVideoList.value) {
+    const video = element.displayData
+    if (!video || video.goto !== 'av' || seen.has(element.uniqueId)) continue
+    const bvid = video.bvid || (video.id > 0 ? av2bv(video.id) : '')
+    if (!bvid) continue
+    seen.add(element.uniqueId)
+    items.push({ key: element.uniqueId, video: bvid === video.bvid ? video : { ...video, bvid } })
+  }
+  return items
+})
+
 const isLoading = ref<boolean>(true)
 const requestFailed = tabState.ref<boolean>('requestFailed', false)
+// 最近一次推荐请求失败的原因，用于在提示和失败状态中说明具体情况
+const lastRecommendFailure = tabState.ref<RequestFailure | null>('lastRecommendFailure', null)
 const needToLoginFirst = tabState.ref<boolean>('needToLoginFirst', false)
 const refreshIdx = tabState.ref<number>('refreshIdx', 1)
 const noMoreContent = tabState.ref<boolean>('noMoreContent', false)
@@ -163,22 +219,29 @@ const hasInitializedData = tabState.ref<boolean>('hasInitializedData', false)
 const selectedDislikeReason = ref<number>(1)
 
 // 修改缓存数据变量，添加前进状态变量
-const cachedVideoList = tabState.ref<VideoElement[]>('cachedVideoList', [])
+const cachedVideoList = tabState.shallowRef<VideoElement[]>('cachedVideoList', [])
 const cachedRefreshIdx = tabState.ref<number>('cachedRefreshIdx', 1)
 
 // 添加前进状态变量
-const forwardVideoList = tabState.ref<VideoElement[]>('forwardVideoList', [])
+const forwardVideoList = tabState.shallowRef<VideoElement[]>('forwardVideoList', [])
 const forwardRefreshIdx = tabState.ref<number>('forwardRefreshIdx', 1)
 
 // APP 模式的缓存和前进状态变量
-const cachedAppVideoList = tabState.ref<AppVideoElement[]>('cachedAppVideoList', [])
-const forwardAppVideoList = tabState.ref<AppVideoElement[]>('forwardAppVideoList', [])
+const cachedAppVideoList = tabState.shallowRef<AppVideoElement[]>('cachedAppVideoList', [])
+const forwardAppVideoList = tabState.shallowRef<AppVideoElement[]>('forwardAppVideoList', [])
+// APP 推荐分页游标：与 PiliPlus 一致，刷新从 0 开始并带 pull=true，之后每次成功请求递增。
+// 不再取列表末尾卡片的 idx，避免整批被过滤或去重时反复请求同一页。
+const appFeedIdx = tabState.ref<number>('appFeedIdx', 0)
+const cachedAppFeedIdx = tabState.ref<number>('cachedAppFeedIdx', 0)
+const forwardAppFeedIdx = tabState.ref<number>('forwardAppFeedIdx', 0)
+// 之前刷新已展示过的 APP 推荐，刷新后不再重复展示
+const appRecentShownKeys = tabState.shallowRef<string[]>('appRecentShownKeys', [])
 
 // 添加状态标记
 const hasBackState = tabState.ref<boolean>('hasBackState', false)
 const hasForwardState = tabState.ref<boolean>('hasForwardState', false)
 
-const PAGE_SIZE = 30
+const APP_SCROLL_LOAD_PAGE_SIZE = 30
 const WEB_REFRESH_PAGE_SIZE = 10
 const WEB_LOAD_MORE_PAGE_SIZE = 12
 const WEB_REFRESH_FRESH_TYPE = 3
@@ -196,6 +259,32 @@ const WEB_RISK_COOLDOWN_STEPS_MS = [5_000, 15_000, 30_000, 60_000] as const
 const APP_REQUEST_MAX_ATTEMPTS = 3
 const APP_REQUEST_RETRY_WINDOW_MS = 5_000
 const APP_REQUEST_RETRY_BASE_DELAY_MS = 250
+const APP_RECENT_SHOWN_MAX_KEYS = 600
+// 参考 PiliPlus 的 HD 推荐请求参数
+const APP_FEED_PARAMS = {
+  build: 8430300,
+  channel: 'master',
+  device: 'phone',
+  device_name: 'android',
+  device_type: 0,
+  disable_rcmd: 0,
+  flush: 8,
+  fnval: 976,
+  fnver: 0,
+  force_host: 2,
+  fourk: 1,
+  guidance: 1,
+  https_url_req: 1,
+  mobi_app: 'android_i',
+  network: 'wifi',
+  platform: 'android',
+  player_net: 1,
+  qn: 32,
+  recsys_mode: 0,
+  statistics: JSON.stringify({ appId: 1, platform: 3, version: '8.43.0', abtest: '' }),
+  voice_balance: 0,
+} as const
+const APP_FOLLOWED_REASONS = new Set(['已关注', '已關注', '新关注', '新關注'])
 const NO_COOKIE_RECOMMEND_STATE_MAX_SHOWLIST_GROUPS = 3
 const WEB_LAST_CLICKLIST_MAX_ITEMS = 50
 const MAX_EMPTY_LOADS = 5 // 最大连续空加载次数
@@ -219,22 +308,25 @@ let webFreshIdx1hTimestamp = tabState.read('webFreshIdx1hTimestamp', Date.now())
 tabState.capture('webFreshIdx1hTimestamp', () => webFreshIdx1hTimestamp)
 const webRefreshBrush = tabState.ref<number>('webRefreshBrush', 0)
 const webLoadMoreBrush = tabState.ref<number>('webLoadMoreBrush', 1)
-let webRecommendationUniqId = tabState.read('webRecommendationUniqId', createWebRecommendationUniqId())
+let webRecommendationUniqId = tabState.read(
+  'webRecommendationUniqId',
+  createWebRecommendationUniqId(),
+)
 tabState.capture('webRecommendationUniqId', () => webRecommendationUniqId)
-const webShowlistGroups = tabState.ref<string[]>('webShowlistGroups', [])
-const webLastClicklist = tabState.ref<string[]>('webLastClicklist', [])
+const webShowlistGroups = tabState.shallowRef<string[]>('webShowlistGroups', [])
+const webLastClicklist = tabState.shallowRef<string[]>('webLastClicklist', [])
 
 const cachedWebFetchRow = tabState.ref<number>('cachedWebFetchRow', 1)
 const cachedWebFreshIdx1h = tabState.ref<number>('cachedWebFreshIdx1h', 1)
 const cachedWebRefreshBrush = tabState.ref<number>('cachedWebRefreshBrush', 0)
 const cachedWebLoadMoreBrush = tabState.ref<number>('cachedWebLoadMoreBrush', 1)
-const cachedWebShowlistGroups = tabState.ref<string[]>('cachedWebShowlistGroups', [])
+const cachedWebShowlistGroups = tabState.shallowRef<string[]>('cachedWebShowlistGroups', [])
 
 const forwardWebFetchRow = tabState.ref<number>('forwardWebFetchRow', 1)
 const forwardWebFreshIdx1h = tabState.ref<number>('forwardWebFreshIdx1h', 1)
 const forwardWebRefreshBrush = tabState.ref<number>('forwardWebRefreshBrush', 0)
 const forwardWebLoadMoreBrush = tabState.ref<number>('forwardWebLoadMoreBrush', 1)
-const forwardWebShowlistGroups = tabState.ref<string[]>('forwardWebShowlistGroups', [])
+const forwardWebShowlistGroups = tabState.shallowRef<string[]>('forwardWebShowlistGroups', [])
 
 const filteredFeedCandidateCount = tabState.ref('filteredFeedCandidateCount', 0)
 const filteredFeedKeptCount = tabState.ref('filteredFeedKeptCount', 0)
@@ -242,46 +334,113 @@ const hasShownFilteredFeedRiskWarning = tabState.ref('hasShownFilteredFeedRiskWa
 const hasFilledRecommendationViewport = tabState.ref('hasFilledRecommendationViewport', false)
 let consecutiveFullyFilteredLoadCount = tabState.read('consecutiveFullyFilteredLoadCount', 0)
 tabState.capture('consecutiveFullyFilteredLoadCount', () => consecutiveFullyFilteredLoadCount)
-let consecutiveFullyFilteredCandidateCount = tabState.read('consecutiveFullyFilteredCandidateCount', 0)
-tabState.capture('consecutiveFullyFilteredCandidateCount', () => consecutiveFullyFilteredCandidateCount)
-let pendingFilteredFeedSampleWarning: { count: number, total: number } | undefined
-const hasActiveWebRecommendationFilter = computed(() => settings.value.enableFilterByDuration
-  || settings.value.enableFilterByViewCount
-  || settings.value.enableFilterByLikeCount
-  || settings.value.enableFilterByTitle
-  || settings.value.enableFilterByUser
-  || settings.value.enableFilterByPublishTime)
-const hasActiveAppRecommendationFilter = computed(() => settings.value.filterOutVerticalVideos
-  || settings.value.enableFilterByDuration
-  || settings.value.enableFilterByViewCount
-  || settings.value.enableFilterByTitle
-  || settings.value.enableFilterByUser)
-const hasActiveRecommendationFilter = computed(() => isWebRecommendationMode.value
-  ? hasActiveWebRecommendationFilter.value
-  : hasActiveAppRecommendationFilter.value)
-const filteredFeedRetentionRate = computed(() => filteredFeedCandidateCount.value > 0
-  ? filteredFeedKeptCount.value / filteredFeedCandidateCount.value
-  : 1)
-const requiresManualFilteredPaging = computed(() => hasActiveRecommendationFilter.value
-  && filteredFeedCandidateCount.value >= FILTERED_FEED_SAMPLE_SIZE
-  && filteredFeedRetentionRate.value < FILTERED_FEED_MIN_RETENTION_RATE)
+let consecutiveFullyFilteredCandidateCount = tabState.read(
+  'consecutiveFullyFilteredCandidateCount',
+  0,
+)
+tabState.capture(
+  'consecutiveFullyFilteredCandidateCount',
+  () => consecutiveFullyFilteredCandidateCount,
+)
+let pendingFilteredFeedSampleWarning: { count: number; total: number } | undefined
+const activeFilters = computed(() =>
+  isWebRecommendationMode.value ? webFilters.value : appFilters.value,
+)
+const hasActiveRecommendationFilter = computed(() => activeFilters.value.count > 0)
+const filteredFeedRetentionRate = computed(() =>
+  filteredFeedCandidateCount.value > 0
+    ? filteredFeedKeptCount.value / filteredFeedCandidateCount.value
+    : 1,
+)
+const requiresManualFilteredPaging = computed(
+  () =>
+    hasActiveRecommendationFilter.value &&
+    filteredFeedCandidateCount.value >= FILTERED_FEED_SAMPLE_SIZE &&
+    filteredFeedRetentionRate.value < FILTERED_FEED_MIN_RETENTION_RATE,
+)
 
-const recommendationFilterSettingsSignature = computed(() => JSON.stringify([
-  settings.value.disableFilterForFollowedUser,
-  settings.value.filterOutVerticalVideos,
-  settings.value.enableFilterByDuration,
-  settings.value.enableFilterByViewCount,
-  settings.value.enableFilterByLikeCount,
-  settings.value.enableFilterByTitle,
-  settings.value.enableFilterByUser,
-  settings.value.enableFilterByPublishTime,
-  settings.value.filterByDuration,
-  settings.value.filterByViewCount,
-  settings.value.filterByLikeCount,
-  settings.value.filterByPublishTime,
-  settings.value.filterByTitle.map(item => item.keyword),
-  settings.value.filterByUser.map(item => item.keyword),
-]))
+const recommendationFilterSettingsSignature = computed(() => activeFilters.value.signature)
+
+const errorReportSource: ApiErrorReportSource = {
+  scene: '个性推荐',
+  queries: ['getRecommendVideos', 'getNoCookieRecommendVideos', 'feedIndex'],
+  getContext: () => ({
+    推荐设置: getRecommendationSettingsDiagnostics(),
+    过滤设置: {
+      ...getRecommendationFilterDiagnostics(),
+      当前模式有生效的过滤: hasActiveRecommendationFilter.value,
+    },
+    推荐流状态: {
+      已加载视频: currentVideoList.value.length,
+      过滤保留: `${filteredFeedKeptCount.value} / ${filteredFeedCandidateCount.value}`,
+      因过滤率过高需手动翻页: requiresManualFilteredPaging.value,
+      连续空加载: isWebRecommendationMode.value
+        ? consecutiveEmptyLoads.value
+        : appConsecutiveEmptyLoads.value,
+      连续整批被过滤: consecutiveFullyFilteredLoadCount,
+      风控冷却等级: webRiskCooldownLevel,
+      风控冷却剩余: `${Math.ceil(getWebRiskCooldownRemainingMs() / 1000)} 秒`,
+      最近失败分类: lastRecommendFailure.value?.kind ?? '无',
+    },
+  }),
+}
+
+function createRecommendationFailureToast(message: string) {
+  return createApiErrorToastContent(message, t('common.api_error.details'), errorReportSource)
+}
+
+function formatApiFailureDetail({ code, message }: RequestFailure): string {
+  const codeText = code === undefined ? '' : String(code)
+  if (!message || message === codeText) return codeText || '-'
+  return codeText ? `${codeText} ${message}` : message
+}
+
+/** 失败原因的说明；无法确定原因时返回 undefined，由调用方使用通用提示。 */
+function getRecommendFailureReason(failure: RequestFailure | null | undefined): string | undefined {
+  switch (failure?.kind) {
+    case 'background':
+      return t('home.recommendation_failure_reason.background')
+    case 'hostPermission':
+      return t('home.recommendation_failure_reason.host_permission')
+    case 'offline':
+      return t('home.recommendation_failure_reason.offline')
+    case 'timeout':
+      return t('home.recommendation_failure_reason.timeout')
+    case 'network':
+      return t('home.recommendation_failure_reason.network')
+    case 'http':
+      return t('home.recommendation_failure_reason.http', { status: failure.status ?? '-' })
+    case 'invalidResponse':
+      return t('home.recommendation_failure_reason.invalid_response')
+    case 'api':
+      return t('home.recommendation_failure_reason.api', {
+        detail: formatApiFailureDetail(failure),
+      })
+    case 'empty':
+      return t('home.recommendation_failure_reason.empty')
+    case 'riskControl':
+      return t('home.recommendation_failure_reason.risk_control')
+    default:
+      return undefined
+  }
+}
+
+function getRecommendFailureMessage(
+  failure: RequestFailure | null | undefined,
+  isAppMode: boolean,
+): string {
+  const reason = getRecommendFailureReason(failure)
+  if (isAppMode)
+    return reason ? t('home.app_recommendation_failed', { reason }) : t('home.app_retry_web')
+  return reason ? t('home.recommendation_failed', { reason }) : t('home.recommendations_retry')
+}
+
+// 无法确定原因时沿用通用的失败说明
+const requestFailedDescription = computed(() => {
+  const failure = lastRecommendFailure.value
+  if (!requestFailed.value || !failure || !getRecommendFailureReason(failure)) return undefined
+  return getRecommendFailureMessage(failure, !isWebRecommendationMode.value)
+})
 
 function resetFilteredFeedPagingState() {
   filteredFeedCandidateCount.value = 0
@@ -294,10 +453,10 @@ function resetFilteredFeedPagingState() {
 
 function showFilteredFeedRiskWarning(count: number, total: number) {
   if (
-    !settings.value.showRecommendationFilterRiskWarning
-    || hasShownFilteredFeedRiskWarning.value
-    || !hasFilledRecommendationViewport.value
-    || total < 1
+    !settings.value.showRecommendationFilterRiskWarning ||
+    hasShownFilteredFeedRiskWarning.value ||
+    !hasFilledRecommendationViewport.value ||
+    total < 1
   ) {
     return
   }
@@ -307,8 +466,7 @@ function showFilteredFeedRiskWarning(count: number, total: number) {
 }
 
 function markRecommendationViewportFilled(hasScrollbar: boolean) {
-  if (!hasScrollbar || hasFilledRecommendationViewport.value)
-    return
+  if (!hasScrollbar || hasFilledRecommendationViewport.value) return
 
   hasFilledRecommendationViewport.value = true
   if (pendingFilteredFeedSampleWarning) {
@@ -319,12 +477,59 @@ function markRecommendationViewportFilled(hasScrollbar: boolean) {
   }
 }
 
+async function checkRecommendationViewportFilled(realItemCount: number): Promise<boolean> {
+  const hasScrollbar = await haveScrollbar()
+  if (realItemCount < 1) return false
+
+  const viewport = scrollViewportRef.value
+  const root = forYouRootRef.value
+  if (!viewport || !root) return hasScrollbar
+
+  const isDocScroll =
+    viewport === document.scrollingElement ||
+    viewport === document.documentElement ||
+    viewport === document.body
+  const viewportBottom = isDocScroll ? window.innerHeight : viewport.getBoundingClientRect().bottom
+  if (viewportBottom <= 0) return false
+
+  const gridEl = root.querySelector<HTMLElement>('.video-card-grid-container')
+  if (!gridEl) return hasScrollbar
+
+  const gridRect = gridEl.getBoundingClientRect()
+  if (gridRect.width <= 0) return false
+
+  // 仅基于真实卡片位置判定首屏是否已填满，排除加载期间尾部骨架屏对 scrollHeight 的临时撑高。
+  const lastRealSlot = gridEl.querySelector<HTMLElement>(
+    `.video-card-slot[data-index="${realItemCount - 1}"]`,
+  )
+  if (!lastRealSlot) {
+    // 末张真实卡片未挂载时，若已有更早的真实卡片在 DOM 中，说明虚拟窗口已将其折叠进底部 spacer（远超视口）。
+    const hasMountedRealSlot = Array.from(
+      gridEl.querySelectorAll<HTMLElement>('.video-card-slot[data-index]'),
+    ).some((slot) => {
+      const index = Number(slot.dataset.index)
+      return Number.isInteger(index) && index >= 0 && index < realItemCount
+    })
+    return hasMountedRealSlot && hasScrollbar
+  }
+
+  const lastRealRect = lastRealSlot.getBoundingClientRect()
+  // 要求真实卡片底边严格越过视口底边，确保尾部骨架卸载后仍存在可滚动溢出且首屏底部无留白。
+  if (lastRealRect.bottom <= viewportBottom) return false
+
+  // 若最后一行真实卡片已进入可见视口，则该行必须满列，避免大屏右下角出现残缺空位。
+  const isLastRowVisible = lastRealRect.top < viewportBottom - 2
+  if (isLastRowVisible && gridRect.right - lastRealRect.right > 4) return false
+
+  return hasScrollbar
+}
+
 function recordFilteredFeedBatch(candidateCount: number, keptCount: number) {
   const fullyFiltered = candidateCount > 0 && keptCount === 0
   if (
-    !hasActiveRecommendationFilter.value
-    || !hasFilledRecommendationViewport.value
-    || !fullyFiltered
+    !hasActiveRecommendationFilter.value ||
+    !hasFilledRecommendationViewport.value ||
+    !fullyFiltered
   ) {
     consecutiveFullyFilteredLoadCount = 0
     consecutiveFullyFilteredCandidateCount = 0
@@ -338,16 +543,14 @@ function recordFilteredFeedBatch(candidateCount: number, keptCount: number) {
 }
 
 function recordFilteredFeedCandidate(kept: boolean) {
-  if (!hasActiveRecommendationFilter.value)
-    return
+  if (!hasActiveRecommendationFilter.value) return
 
   filteredFeedCandidateCount.value++
-  if (kept)
-    filteredFeedKeptCount.value++
+  if (kept) filteredFeedKeptCount.value++
 
   if (
-    filteredFeedCandidateCount.value === FILTERED_FEED_SAMPLE_SIZE
-    && filteredFeedKeptCount.value < FILTERED_FEED_RISK_WARNING_MIN_KEPT
+    filteredFeedCandidateCount.value === FILTERED_FEED_SAMPLE_SIZE &&
+    filteredFeedKeptCount.value < FILTERED_FEED_RISK_WARNING_MIN_KEPT
   ) {
     pendingFilteredFeedSampleWarning = {
       count: filteredFeedKeptCount.value,
@@ -367,22 +570,10 @@ function isDocumentVisible(): boolean {
   return document.visibilityState === 'visible'
 }
 
-const initTimers = new Set<number>()
 const retryTimers = new Map<number, () => void>()
 let initialDataPromise: Promise<void> | undefined
 
-function scheduleInitTask(task: () => void, delay: number) {
-  const timer = window.setTimeout(() => {
-    initTimers.delete(timer)
-    if (tabState.isCurrent())
-      task()
-  }, delay)
-  initTimers.add(timer)
-}
-
 function clearInitTimers() {
-  initTimers.forEach(timer => window.clearTimeout(timer))
-  initTimers.clear()
   for (const [timer, resolve] of retryTimers) {
     window.clearTimeout(timer)
     resolve()
@@ -391,8 +582,7 @@ function clearInitTimers() {
 }
 
 function ensureInitialData() {
-  if (hasInitializedData.value || initialDataPromise)
-    return
+  if (hasInitializedData.value || initialDataPromise) return
 
   // 首次请求不能依赖可能在卸载时被清理的延迟定时器，否则快速的
   // 页面切换可能留下永久骨架屏，且不会真正发起推荐接口请求。
@@ -404,36 +594,40 @@ function ensureInitialData() {
 tabState.capture('appAuthorized', () => Boolean(appAuthTokens.value.accessToken))
 
 onMounted(() => {
-  if (!tabState.isCurrent())
-    return
+  if (!tabState.isCurrent()) return
   if (tabState.restored) {
     forYouStore.resetState()
     isLoading.value = false
     initPageAction()
-    const authorizationChanged = settings.value.recommendationMode === 'app'
-      && tabState.read('appAuthorized', false) !== Boolean(appAuthTokens.value.accessToken)
-    if (authorizationChanged)
-      hasInitializedData.value = false
-    else if (currentVideoList.value.length > 0)
-      hasInitializedData.value = true
+    const authorizationChanged =
+      settings.value.recommendationMode === 'app' &&
+      tabState.read('appAuthorized', false) !== Boolean(appAuthTokens.value.accessToken)
+    if (authorizationChanged) hasInitializedData.value = false
+    else if (currentVideoList.value.length > 0) hasInitializedData.value = true
     ensureInitialData()
     return
   }
-  const preservedModeHasItems = settings.value.recommendationMode === 'app'
-    ? forYouStore.state.appVideoList.length > 0
-    : forYouStore.state.videoList.length > 0
+  const preservedModeHasItems =
+    settings.value.recommendationMode === 'app'
+      ? forYouStore.state.appVideoList.length > 0
+      : forYouStore.state.videoList.length > 0
 
   // 如果启用状态保留且store中有数据，则恢复状态
   if (
-    settings.value.preserveForYouState
-    && forYouStore.state.isInitialized
-    && forYouStore.state.recommendationMode === settings.value.recommendationMode
-    && preservedModeHasItems
+    settings.value.preserveForYouState &&
+    forYouStore.state.isInitialized &&
+    forYouStore.state.recommendationMode === settings.value.recommendationMode &&
+    (settings.value.recommendationMode !== 'app' ||
+      forYouStore.state.appRecommendationColumn === settings.value.appRecommendationColumn) &&
+    preservedModeHasItems
   ) {
     // 恢复关键状态
     const savedState = forYouStore.getCompleteState()
     videoList.value = [...savedState.videoList]
     appVideoList.value = [...savedState.appVideoList]
+    appFeedIdx.value = savedState.appFeedIdx ?? 0
+    appRecentShownKeys.value =
+      savedState.appRecentShownKeys?.slice(-APP_RECENT_SHOWN_MAX_KEYS) || []
     refreshIdx.value = savedState.refreshIdx
     webFreshIdx1h.value = savedState.webFreshIdx1h ?? 1
     webFreshIdx1hTimestamp = savedState.webFreshIdx1hTimestamp ?? Date.now()
@@ -445,14 +639,14 @@ onMounted(() => {
     noMoreContent.value = savedState.noMoreContent
     if (savedState.webShowlistGroups?.length)
       webShowlistGroups.value = savedState.webShowlistGroups.filter(Boolean).slice(-1)
-    else
-      rebuildShowlistGroupsFromList(videoList.value)
+    else rebuildShowlistGroupsFromList(videoList.value)
     hasInitializedData.value = true
     isLoading.value = false
     void nextTick(async () => {
-      const hasScrollbar = await haveScrollbar()
-      if (tabState.isCurrent())
-        markRecommendationViewportFilled(hasScrollbar)
+      const viewportFilled =
+        Boolean(savedState.scrollTop && savedState.scrollTop > 0) ||
+        (await checkRecommendationViewportFilled(currentVideoList.value.length))
+      if (tabState.isCurrent()) markRecommendationViewportFilled(viewportFilled)
     })
 
     // Store 只负责跨卸载恢复。数据已交还给当前组件后立即释放快照，
@@ -478,27 +672,22 @@ onMounted(() => {
     forwardWebRefreshBrush.value = 0
     forwardWebLoadMoreBrush.value = 1
 
-    // 恢复滚动位置
-    if (savedState.scrollTop) {
+    // 恢复滚动位置。搜索页模式下靠近顶部切回时保持当前位置，但重新挂载首页后
+    // 栏目位置表已清空，store 中保留的较深位置仍需恢复。
+    if (
+      savedState.scrollTop &&
+      (!tabState.preserveScrollOnEntry || !isWithinHomeContentStart(savedState.scrollTop))
+    ) {
       nextTick(() => {
         const viewport = scrollViewportRef.value
-        if (tabState.isCurrent() && viewport)
-          viewport.scrollTop = savedState.scrollTop || 0
+        if (tabState.isCurrent() && viewport) jumpScrollTo(viewport, savedState.scrollTop || 0)
       })
     }
 
-    // 延迟初始化页面交互功能，避免立即触发数据加载
-    scheduleInitTask(() => {
-      initPageAction()
-      // 在初始化页面交互功能后，再次确保按钮状态正确
-      scheduleInitTask(() => {
-        if (settings.value.preserveForYouState) {
-          undoForwardState.value = UndoForwardState.Hidden
-        }
-      }, 100)
-    }, 1000)
-  }
-  else {
+    // 立即注册页面刷新与撤销交互，避免返回首页后短时间内点击刷新按钮无响应。
+    initPageAction()
+    undoForwardState.value = UndoForwardState.Hidden
+  } else {
     // 首次加载或未启用状态保留时，初始化数据
     initPageAction()
     ensureInitialData()
@@ -517,6 +706,8 @@ onBeforeUnmount(() => {
     const currentState = {
       videoList: [...videoList.value],
       appVideoList: [...appVideoList.value],
+      appFeedIdx: appFeedIdx.value,
+      appRecentShownKeys: [...appRecentShownKeys.value],
       refreshIdx: refreshIdx.value,
       webFreshIdx1h: webFreshIdx1h.value,
       webFreshIdx1hTimestamp,
@@ -529,6 +720,7 @@ onBeforeUnmount(() => {
       noMoreContent: noMoreContent.value,
       isInitialized: true,
       recommendationMode: settings.value.recommendationMode,
+      appRecommendationColumn: settings.value.appRecommendationColumn,
       scrollTop, // 保存滚动位置
     }
     forYouStore.saveCompleteState(currentState)
@@ -537,7 +729,10 @@ onBeforeUnmount(() => {
 
 onKeyStroke((e: KeyboardEvent) => {
   if (showDislikeDialog.value) {
-    const dislikeReasons = activatedAppVideo.value?.three_point_v2?.find(option => option.type === ThreePointV2Type.Dislike)?.reasons || []
+    const dislikeReasons =
+      activatedAppVideo.value?.three_point_v2?.find(
+        (option) => option.type === ThreePointV2Type.Dislike,
+      )?.reasons || []
 
     if (e.key >= '0' && e.key <= '9') {
       e.preventDefault()
@@ -545,16 +740,17 @@ onKeyStroke((e: KeyboardEvent) => {
         if (dislikeReasons[Number(e.key) - 1] && reason.id === dislikeReasons[Number(e.key) - 1].id)
           selectedDislikeReason.value = reason.id
       })
-    }
-    else if (e.key === 'ArrowUp') {
+    } else if (e.key === 'ArrowUp') {
       e.preventDefault()
-      const currentIndex = dislikeReasons.findIndex(reason => selectedDislikeReason.value === reason.id)
-      if (currentIndex > 0)
-        selectedDislikeReason.value = dislikeReasons[currentIndex - 1].id
-    }
-    else if (e.key === 'ArrowDown') {
+      const currentIndex = dislikeReasons.findIndex(
+        (reason) => selectedDislikeReason.value === reason.id,
+      )
+      if (currentIndex > 0) selectedDislikeReason.value = dislikeReasons[currentIndex - 1].id
+    } else if (e.key === 'ArrowDown') {
       e.preventDefault()
-      const currentIndex = dislikeReasons.findIndex(reason => selectedDislikeReason.value === reason.id)
+      const currentIndex = dislikeReasons.findIndex(
+        (reason) => selectedDislikeReason.value === reason.id,
+      )
       if (currentIndex < dislikeReasons.length - 1)
         selectedDislikeReason.value = dislikeReasons[currentIndex + 1].id
     }
@@ -588,21 +784,166 @@ function transformWebVideo(item: VideoItem): VideoCardDisplayData {
   }
 }
 
+// 推荐理由可能以「|」组合多项，如「1万点赞 | 竖屏」
+function getAppRcmdReasons(item: AppVideoItem): string[] {
+  const reason = item.rcmd_reason
+  const text = typeof reason === 'string' ? reason : reason?.content
+  return (
+    text
+      ?.split('|')
+      .map((part) => part.trim())
+      .filter(Boolean) ?? []
+  )
+}
+
+const APP_CHANNEL_REASON_PREFIX = '频道:'
+
+function getAppChannelNames(item: AppVideoItem): string[] {
+  const reasons =
+    item.three_point_v2?.find((option) => option.type === ThreePointV2Type.Dislike)?.reasons ?? []
+  return reasons
+    .flatMap(({ name }) =>
+      name?.startsWith(APP_CHANNEL_REASON_PREFIX)
+        ? [name.slice(APP_CHANNEL_REASON_PREFIX.length).trim()]
+        : [],
+    )
+    .filter(Boolean)
+}
+
+function isAppVerticalVideo(item: AppVideoItem): boolean {
+  return getAppRcmdReasons(item).includes('竖屏') || (!!item.uri && isVerticalVideo(item.uri))
+}
+
+const APP_FEED_STRIPPED_QUERY_PARAMS = new Set([
+  'player_preload',
+  'report_flow_data',
+  'trackid',
+  'player_width',
+  'player_height',
+  'player_rotate',
+  'player_net',
+])
+const APP_FEED_MAX_QUERY_PARAM_LENGTH = 512
+
+/**
+ * 归一化 APP 推荐流中番剧/漫剧（card_goto === 'bangumi'）的跳转地址。
+ * APP 推荐接口返回的 https://...bangumi/play/... uri 常携带 player_preload 等超长
+ * 预加载参数（可达十余 KB），直接跳转到网页端会触发 HTTP 431 Request Header Fields Too Large。
+ */
+function getAppBangumiUrl(uri?: string, param?: string): string {
+  const trimmedUri = uri?.trim()
+  if (trimmedUri) {
+    if (/^https?:\/\//i.test(trimmedUri)) {
+      try {
+        const parsedUrl = new URL(trimmedUri)
+        const hostname = parsedUrl.hostname.toLowerCase()
+        if (hostname === 'bilibili.com' || hostname.endsWith('.bilibili.com')) {
+          const playMatch = parsedUrl.pathname.match(
+            /(?:^|\/)(bangumi|cheese)\/play\/(ep|ss)(\d+)(?:\/|$)/i,
+          )
+          if (playMatch) {
+            return `https://www.bilibili.com/${playMatch[1].toLowerCase()}/play/${playMatch[2].toLowerCase()}${playMatch[3]}`
+          }
+        }
+
+        const keysToDelete: string[] = []
+        for (const [key, value] of parsedUrl.searchParams.entries()) {
+          const lowerKey = key.toLowerCase()
+          if (
+            APP_FEED_STRIPPED_QUERY_PARAMS.has(lowerKey) ||
+            lowerKey.startsWith('player_') ||
+            lowerKey.startsWith('report_') ||
+            value.length >= APP_FEED_MAX_QUERY_PARAM_LENGTH
+          ) {
+            keysToDelete.push(key)
+          }
+        }
+        for (const key of keysToDelete) {
+          parsedUrl.searchParams.delete(key)
+        }
+        return parsedUrl.toString()
+      } catch {
+        const fallbackMatch = trimmedUri.match(/\/(bangumi|cheese)\/play\/(ep|ss)(\d+)/i)
+        if (fallbackMatch) {
+          return `https://www.bilibili.com/${fallbackMatch[1].toLowerCase()}/play/${fallbackMatch[2].toLowerCase()}${fallbackMatch[3]}`
+        }
+      }
+    }
+
+    // bilibili://pgc/season/ep/123456 或 bilibili://pgc/season/123456
+    const pgcMatch = trimmedUri.match(/^bilibili:\/\/pgc\/season\/(ep\/)?(\d+)/i)
+    if (pgcMatch) {
+      return `https://www.bilibili.com/bangumi/play/${pgcMatch[1] ? 'ep' : 'ss'}${pgcMatch[2]}`
+    }
+
+    // bilibili://bangumi/episode/123456 或 bilibili://bangumi/season/123456
+    const bangumiSchemeMatch = trimmedUri.match(/^bilibili:\/\/bangumi\/(episode|season)\/(\d+)/i)
+    if (bangumiSchemeMatch) {
+      return `https://www.bilibili.com/bangumi/play/${bangumiSchemeMatch[1].toLowerCase() === 'episode' ? 'ep' : 'ss'}${bangumiSchemeMatch[2]}`
+    }
+  }
+
+  const trimmedParam = param?.trim()
+  if (trimmedParam && /^\d+$/.test(trimmedParam)) {
+    return `https://www.bilibili.com/bangumi/play/ep${trimmedParam}`
+  }
+
+  return ''
+}
+
+/**
+ * 将 HD 接口的卡片归一化为原有字段：HD 接口不返回 bvid 与 mask.avatar，
+ * UP 主信息位于 args / desc_button，关注状态位于字符串形式的 rcmd_reason。
+ */
+function normalizeAppVideoItem(item: AppVideoItem): AppVideoItem {
+  const paramAid = item.card_goto === 'av' ? Number(item.param) : 0
+  const aid =
+    item.player_args?.aid ||
+    item.args?.aid ||
+    (Number.isSafeInteger(paramAid) && paramAid > 0 ? paramAid : undefined)
+  const followedReason = getAppRcmdReasons(item).find((reason) => APP_FOLLOWED_REASONS.has(reason))
+
+  return {
+    ...item,
+    bvid: item.bvid?.trim() || (item.card_goto === 'av' && aid ? av2bv(aid) : undefined),
+    args: {
+      ...item.args,
+      aid,
+      up_id: item.args?.up_id || item.mask?.avatar?.up_id,
+      up_name: item.args?.up_name || item.mask?.avatar?.text || item.desc_button?.text,
+    },
+    // 单列接口没有「已关注」推荐理由，改用 is_atten 标记
+    bottom_rcmd_reason:
+      item.bottom_rcmd_reason || followedReason || (item.is_atten ? '已关注' : undefined),
+  }
+}
+
 function transformAppVideo(item: AppVideoItem): VideoCardDisplayData {
   // 预先计算 followed 状态，避免多次 trim 和比较
   const bottomReason = item?.bottom_rcmd_reason?.trim()
-  const followed = bottomReason === '已关注' || bottomReason === '已關注'
+  const followed = !!bottomReason && APP_FOLLOWED_REASONS.has(bottomReason)
 
   // 预先计算 capsuleText，提取复杂逻辑
-  const descPart = item?.desc?.split('·')?.[1]?.trim()
+  // 单列接口的 desc 为「UP 主 · 发布时间」，联合投稿时 multiply_desc.extra 为「等N人联合创作 · 发布时间」
+  const descPart = (item.multiply_desc?.extra || item.desc)?.split('·')?.[1]?.trim()
   const capsuleText = descPart || (followed ? bottomReason : undefined)
+
+  // HD 接口的推荐理由（如「1万点赞」）；竖屏已有类型图标，关注状态已由 followed 体现
+  // 之后追加「我不想看」中的频道名（如「频道:二次元」），作为视频所属频道标签显示
+  const tags = [
+    ...new Set([
+      ...getAppRcmdReasons(item).filter(
+        (reason) => reason !== '竖屏' && !APP_FOLLOWED_REASONS.has(reason),
+      ),
+      ...getAppChannelNames(item),
+    ]),
+  ].map((reason) => decodeHtmlEntities(reason))
 
   // 预先计算 type，避免在模板中调用函数
   let type: 'horizontal' | 'vertical' | 'bangumi' = 'horizontal'
   if (item.card_goto === 'bangumi') {
     type = 'bangumi'
-  }
-  else if (item.uri && isVerticalVideo(item.uri)) {
+  } else if (isAppVerticalVideo(item)) {
     type = 'vertical'
   }
 
@@ -614,20 +955,26 @@ function transformAppVideo(item: AppVideoItem): VideoCardDisplayData {
     title: decodeHtmlEntities(item.title),
     cover: item.cover || '',
     author: {
-      name: decodeHtmlEntities(item?.mask?.avatar?.text || ''),
+      name: decodeHtmlEntities(item.args?.up_name || ''),
+      // 单列接口在 avatar 中返回头像，双列接口不返回，留空时卡片隐藏头像
       authorFace: item?.mask?.avatar?.cover || item?.avatar?.cover || '',
       followed,
-      mid: item?.mask?.avatar?.up_id || 0,
+      mid: item.args?.up_id || 0,
     },
+    // App 推荐的 rname 为分区名，tname 为话题标签
+    category: decodeHtmlEntities(item.args?.rname) || undefined,
+    tag: tags.length > 0 ? tags : undefined,
     capsuleText: decodeHtmlEntities(capsuleText),
     bvid: item.bvid || '',
     viewStr: item.cover_left_text_1,
     danmakuStr: item.cover_left_text_2,
+    like: item.like_button?.count,
     cid: item?.player_args?.cid,
-    goto: item?.goto,
+    // 与 PiliPlus 一致，不感兴趣接口的 goto 取 card_goto
+    goto: item.card_goto,
     param: item?.param,
     trackId: item?.track_id,
-    url: item?.goto === 'bangumi' ? item.uri : '',
+    url: item.card_goto === 'bangumi' ? getAppBangumiUrl(item.uri, item.param) : '',
     type,
     threePointV2: item?.three_point_v2 || [],
   }
@@ -635,8 +982,7 @@ function transformAppVideo(item: AppVideoItem): VideoCardDisplayData {
 
 function getWebVideoKey(item: VideoItem): string {
   const bvid = item.bvid?.trim()
-  if (bvid)
-    return bvid
+  if (bvid) return bvid
   return `${item.id}`
 }
 
@@ -647,24 +993,100 @@ function isValidWebRecommendationVideo(item: VideoItem): boolean {
 function getAppVideoKeys(item: AppVideoItem): string[] {
   const keys: string[] = []
   const bvid = item.bvid?.trim()
-  if (bvid)
-    keys.push(`bvid:${bvid}`)
+  if (bvid) keys.push(`bvid:${bvid}`)
 
   const aid = item.args?.aid
-  if (aid && aid > 0)
-    keys.push(`aid:${aid}`)
+  if (aid && aid > 0) keys.push(`aid:${aid}`)
+
+  // 番剧等卡片可能没有 aid，用卡片类型与 param 兜底
+  const param = `${item.param ?? ''}`.trim()
+  if (param && item.card_goto !== 'av') keys.push(`${item.card_goto}:${param}`)
   return keys
 }
 
+// 列表由 shallowRef 整体替换。追加时将索引转给新数组，撤销、前进和恢复缓存
+// 时按数组身份取回或重建，避免旧列表共享被追加过的 Set。
+function createRecommendationIndex<T>(getKeys: (item: T) => string[]) {
+  type Row = { item?: T }
+  const cache = new WeakMap<Row[], { keys: Set<string>; hasEmpty: boolean }>()
+  function get(list: Row[]) {
+    let index = cache.get(list)
+    if (!index) {
+      index = { keys: new Set<string>(), hasEmpty: false }
+      for (const row of list) {
+        if (!row.item) {
+          index.hasEmpty = true
+          continue
+        }
+        for (const key of getKeys(row.item)) index.keys.add(key)
+      }
+      cache.set(list, index)
+    }
+    return index
+  }
+
+  function append<E extends Row>(list: E[], added: E[], fillEmpty?: boolean) {
+    const index = get(list)
+    let next: E[]
+    if (index.hasEmpty && fillEmpty !== undefined) {
+      // 仅 Web 推荐可能带占位；按顺序补位并一次性移除剩余空位。
+      next = []
+      let cursor = 0
+      for (const row of list) {
+        if (row.item) next.push(row)
+        else if (fillEmpty && cursor < added.length) next.push(added[cursor++])
+      }
+      next.push(...added.slice(cursor))
+      index.hasEmpty = false
+    } else {
+      if (!added.length) return list
+      next = [...list, ...added]
+    }
+    cache.delete(list)
+    for (const row of added) {
+      if (!row.item) continue
+      for (const key of getKeys(row.item)) index.keys.add(key)
+    }
+    cache.set(next, index)
+    return next
+  }
+
+  return { get, append }
+}
+
+const webRecommendationIndex = createRecommendationIndex<VideoItem>((item) => [
+  getWebVideoKey(item),
+])
+const appRecommendationIndex = createRecommendationIndex(getAppVideoKeys)
+
+function isAppAdItem(item: AppVideoItem): boolean {
+  return (
+    item.card_type?.includes('banner') ||
+    item.card_type === 'cm_v1' ||
+    item.card_goto === 'ad_av' ||
+    item.card_goto === 'ad_web_s' ||
+    !!item.ad_info
+  )
+}
+
 function isValidAppRecommendationVideo(item: AppVideoItem): boolean {
-  return (item.card_goto === 'av' || item.card_goto === 'bangumi')
-    && getAppVideoKeys(item).length > 0
+  return (item.card_goto === 'av' || item.card_goto === 'bangumi') && !isAppAdItem(item)
+}
+
+function rememberAppRecentShown(list: AppVideoElement[]) {
+  const listKeySet = appRecommendationIndex.get(list).keys
+  if (!listKeySet.size) return
+
+  // 重新出现的记录移到末尾，超出上限时优先淘汰最早展示的
+  appRecentShownKeys.value = [
+    ...appRecentShownKeys.value.filter((key) => !listKeySet.has(key)),
+    ...listKeySet,
+  ].slice(-APP_RECENT_SHOWN_MAX_KEYS)
 }
 
 function getWebShowlistEntry(item: VideoItem, exposed = false): string | undefined {
   const goto = `${item.goto || ''}`.trim()
-  if (!goto)
-    return undefined
+  if (!goto) return undefined
 
   const sourceId = item.id || item.business_info?.src_id || 'undefined'
   const archiveAid = goto === 'ad' ? item.business_info?.archive?.aid : undefined
@@ -674,7 +1096,7 @@ function getWebShowlistEntry(item: VideoItem, exposed = false): string | undefin
 
 function buildLastShowlistGroup(items: VideoItem[]): string {
   return items
-    .map(item => getWebShowlistEntry(item))
+    .map((item) => getWebShowlistEntry(item))
     .filter((entry): entry is string => !!entry)
     .join(',')
 }
@@ -684,8 +1106,7 @@ function getLastShowlistFromGroups(): string {
 }
 
 function getNoCookieStoredLastShowlist(): string {
-  if (!settings.value.rememberNoCookieRecommendationState)
-    return ''
+  if (!settings.value.rememberNoCookieRecommendationState) return ''
 
   return noCookieForYouRecommendationState.value.showlistGroups
     .filter(Boolean)
@@ -694,24 +1115,26 @@ function getNoCookieStoredLastShowlist(): string {
 }
 
 function getNoCookieNextFreshIdx(): number {
-  if (!settings.value.rememberNoCookieRecommendationState)
-    return refreshIdx.value
+  if (!settings.value.rememberNoCookieRecommendationState) return refreshIdx.value
 
   const nextFreshIdx = noCookieForYouRecommendationState.value.nextFreshIdx
   return Number.isFinite(nextFreshIdx) && nextFreshIdx > 0 ? Math.floor(nextFreshIdx) : 1
 }
 
-function saveNoCookieRecommendationState(group: string, recommendationMode: string, nextFreshIdx?: number) {
+function saveNoCookieRecommendationState(
+  group: string,
+  recommendationMode: string,
+  nextFreshIdx?: number,
+) {
   if (recommendationMode !== 'webNoCookie' || !settings.value.rememberNoCookieRecommendationState)
     return
-  if (!group && nextFreshIdx === undefined)
-    return
+  if (!group && nextFreshIdx === undefined) return
 
-  const groups = noCookieForYouRecommendationState.value.showlistGroups
-    .filter(storedGroup => storedGroup && storedGroup !== group)
+  const groups = noCookieForYouRecommendationState.value.showlistGroups.filter(
+    (storedGroup) => storedGroup && storedGroup !== group,
+  )
 
-  if (group)
-    groups.push(group)
+  if (group) groups.push(group)
 
   noCookieForYouRecommendationState.value = {
     showlistGroups: groups.slice(-NO_COOKIE_RECOMMEND_STATE_MAX_SHOWLIST_GROUPS),
@@ -722,7 +1145,7 @@ function saveNoCookieRecommendationState(group: string, recommendationMode: stri
 function rebuildShowlistGroupsFromList(list: VideoElement[]) {
   const items = list
     .slice(-WEB_LOAD_MORE_PAGE_SIZE)
-    .map(video => video.item)
+    .map((video) => video.item)
     .filter((item): item is VideoItem => !!item)
   const group = buildLastShowlistGroup(items)
   webShowlistGroups.value = group ? [group] : []
@@ -734,10 +1157,8 @@ function createWebRecommendationUniqId(): string {
 
 function getWebRecommendationDevice(): 'win' | 'mac' | 'linux' | 'unknown' {
   const userAgent = navigator.userAgent
-  if (/windows|win32|win64|wow32|wow64/i.test(userAgent))
-    return 'win'
-  if (/macintosh|macintel|macppc|mac68k|macos/i.test(userAgent))
-    return 'mac'
+  if (/windows|win32|win64|wow32|wow64/i.test(userAgent)) return 'win'
+  if (/macintosh|macintel|macppc|mac68k|macos/i.test(userAgent)) return 'mac'
   if ((/linux/i.test(userAgent) && !/android/i.test(userAgent)) || /x11/i.test(userAgent))
     return 'linux'
   return 'unknown'
@@ -780,33 +1201,33 @@ function resetWebRecommendState() {
 }
 
 function markWebRecommendationExposed(element: VideoElement | AppVideoElement) {
-  if (!isWebRecommendationMode.value || !element.item)
-    return
+  if (!isWebRecommendationMode.value || !element.item) return
 
   const item = element.item as VideoItem
   const pendingEntry = getWebShowlistEntry(item)
   const exposedEntry = getWebShowlistEntry(item, true)
-  if (!pendingEntry || !exposedEntry)
-    return
+  if (!pendingEntry || !exposedEntry) return
 
-  webShowlistGroups.value = webShowlistGroups.value.map(group => group
-    .split(',')
-    .map(entry => entry === pendingEntry ? exposedEntry : entry)
-    .join(','))
+  webShowlistGroups.value = webShowlistGroups.value.map((group) =>
+    group
+      .split(',')
+      .map((entry) => (entry === pendingEntry ? exposedEntry : entry))
+      .join(','),
+  )
 }
 
 function recordWebRecommendationClick(element: VideoElement | AppVideoElement) {
-  if (!isWebRecommendationMode.value || !element.item)
-    return
+  if (!isWebRecommendationMode.value || !element.item) return
 
   const item = element.item as VideoItem
   const goto = `${item.goto || ''}`.trim()
-  if (!goto || !item.id)
-    return
+  if (!goto || !item.id) return
 
-  webLastClicklist.value.push(`${goto}_${item.id}`)
-  if (webLastClicklist.value.length > WEB_LAST_CLICKLIST_MAX_ITEMS)
-    webLastClicklist.value = webLastClicklist.value.slice(-WEB_LAST_CLICKLIST_MAX_ITEMS)
+  const nextClicklist = [...webLastClicklist.value, `${goto}_${item.id}`]
+  webLastClicklist.value =
+    nextClicklist.length > WEB_LAST_CLICKLIST_MAX_ITEMS
+      ? nextClicklist.slice(-WEB_LAST_CLICKLIST_MAX_ITEMS)
+      : nextClicklist
 }
 
 function waitForRecommendRetry(delayMs: number): Promise<void> {
@@ -819,7 +1240,11 @@ function waitForRecommendRetry(delayMs: number): Promise<void> {
   })
 }
 
-function getRecommendRetryDelay(attempt: number, baseDelayMs: number, remainingWindowMs: number): number {
+function getRecommendRetryDelay(
+  attempt: number,
+  baseDelayMs: number,
+  remainingWindowMs: number,
+): number {
   return Math.max(0, Math.min(baseDelayMs * 2 ** Math.max(0, attempt - 1), remainingWindowMs))
 }
 
@@ -828,8 +1253,7 @@ function getWebRiskCooldownRemainingMs(): number {
 }
 
 function isWebRiskCooldownActive(): boolean {
-  if (getWebRiskCooldownRemainingMs() > 0)
-    return true
+  if (getWebRiskCooldownRemainingMs() > 0) return true
 
   webRiskCooldownUntil.value = 0
   webRiskCooldownToastKey = 0
@@ -857,15 +1281,15 @@ function resetWebRiskRecoveryState() {
 }
 
 function notifyWebRiskCooldown() {
-  if (!isWebRiskCooldownActive())
-    return
+  if (!isWebRiskCooldownActive()) return
 
-  if (webRiskCooldownToastKey === webRiskCooldownUntil.value)
-    return
+  if (webRiskCooldownToastKey === webRiskCooldownUntil.value) return
 
   webRiskCooldownToastKey = webRiskCooldownUntil.value
   const remainingSeconds = Math.max(1, Math.ceil(getWebRiskCooldownRemainingMs() / 1000))
-  toast.error(t('home.risk_control_paused', { seconds: remainingSeconds }))
+  toast.error(
+    createRecommendationFailureToast(t('home.risk_control_paused', { seconds: remainingSeconds })),
+  )
 }
 
 function stopWebRecommendationForRisk() {
@@ -875,9 +1299,8 @@ function stopWebRecommendationForRisk() {
   notifyWebRiskCooldown()
 }
 
-watch(() => settings.value.recommendationMode, () => {
-  if (!tabState.isCurrent())
-    return
+watch(recommendationFeedKey, () => {
+  if (!tabState.isCurrent()) return
   requestVersion++
   noMoreContent.value = false
   resetWebRiskRecoveryState()
@@ -893,6 +1316,8 @@ watch(() => settings.value.recommendationMode, () => {
   cachedVideoList.value = []
   forwardAppVideoList.value = []
   cachedAppVideoList.value = []
+  cachedAppFeedIdx.value = 0
+  forwardAppFeedIdx.value = 0
   cachedWebFetchRow.value = 1
   cachedWebFreshIdx1h.value = 1
   cachedWebRefreshBrush.value = 0
@@ -917,20 +1342,25 @@ watch(() => settings.value.recommendationMode, () => {
 
 // APP 扫码授权只会更新本地 access token，不会改变网页 Cookie 登录态。
 // 仅监听「有无 token」的变化，避免后台例行轮换 token 时打断当前推荐流。
-watch(() => Boolean(appAuthTokens.value.accessToken), () => {
-  if (tabState.isCurrent() && settings.value.recommendationMode === 'app')
-    void initData()
-})
+watch(
+  () => Boolean(appAuthTokens.value.accessToken),
+  () => {
+    if (tabState.isCurrent() && settings.value.recommendationMode === 'app') void initData()
+  },
+)
 
 async function initData() {
-  if (!tabState.isCurrent())
-    return
+  if (!tabState.isCurrent()) return
   requestVersion++
+  isRecursiveLoading.value = false
   // 当前组件即将持有最新列表，旧的跨卸载快照不再有保留价值。
   forYouStore.resetState()
   // 用户主动刷新必须重新获得一次完整请求机会；成功后才重置递增冷却等级。
   clearActiveWebRiskCooldown()
   hasInitializedData.value = false
+  // 刷新前展示过的 APP 推荐记入最近展示，新一轮推荐中不再重复出现
+  rememberAppRecentShown(appVideoList.value)
+  appFeedIdx.value = 0
   // 直接清空列表，骨架屏由 VideoCardGrid 自动处理
   videoList.value = []
   appVideoList.value = []
@@ -942,21 +1372,20 @@ async function initData() {
   consecutiveEmptyLoads.value = 0 // 重置空加载计数器
   appConsecutiveEmptyLoads.value = 0 // 重置APP模式空加载计数器
   requestFailed.value = false // 重置请求失败状态
+  lastRecommendFailure.value = null
   needToLoginFirst.value = false
   try {
     await getData('refresh')
-  }
-  finally {
-    if (tabState.isCurrent())
-      hasInitializedData.value = true
+  } finally {
+    if (tabState.isCurrent()) hasInitializedData.value = true
   }
 }
 
 async function getData(webRequestType: WebRecommendRequestType = 'refresh') {
-  if (!tabState.isCurrent())
-    return
+  if (!tabState.isCurrent()) return
   const version = requestVersion
   if (isWebRecommendationMode.value && isWebRiskCooldownActive()) {
+    isLoading.value = false
     noMoreContent.value = true
     notifyWebRiskCooldown()
     return
@@ -965,36 +1394,52 @@ async function getData(webRequestType: WebRecommendRequestType = 'refresh') {
   emit('beforeLoading')
   isLoading.value = true
   requestFailed.value = false
+  lastRecommendFailure.value = null
+
+  let finishedLoading = false
+  const finishLoading = () => {
+    if (finishedLoading) return
+    if (tabState.isCurrent() && version === requestVersion) {
+      finishedLoading = true
+      isLoading.value = false
+      emit('afterLoading')
+    }
+  }
 
   try {
     if (isWebRecommendationMode.value) {
-      await getRecommendVideos(version, webRequestType)
-    }
-    else {
+      await getRecommendVideos(version, webRequestType, finishLoading)
+    } else {
       try {
-        await getAppRecommendVideos(version, webRequestType)
-      }
-      catch (error) {
-        if (!tabState.isCurrent() || version !== requestVersion || settings.value.recommendationMode !== 'app')
+        await getAppRecommendVideos(version, webRequestType, finishLoading)
+      } catch (error) {
+        if (
+          !tabState.isCurrent() ||
+          version !== requestVersion ||
+          settings.value.recommendationMode !== 'app'
+        )
           return
 
         console.error('App recommendation failed:', error)
 
         // 检查是否启用自动切换
         if (settings.value.autoSwitchRecommendationMode) {
-          // 切换到 web 模式并提示用户
+          // 切换到 web 模式并提示用户；Web 模式若同样失败会给出自己的原因说明。
           settings.value.recommendationMode = 'web'
-          toast.warning(t('home.app_fallback_web'))
-        }
-        else {
+          // 回退成功后页面没有失败状态，这条提示是查看详情的唯一入口，需要留足点击时间。
+          toast.warning(createRecommendationFailureToast(t('home.app_fallback_web')), {
+            timeout: 10_000,
+          })
+        } else {
+          const failure = getRequestFailure(error)
+          lastRecommendFailure.value = failure
           requestFailed.value = true
           noMoreContent.value = true
-          toast.error(t('home.app_retry_web'))
+          toast.error(createRecommendationFailureToast(getRecommendFailureMessage(failure, true)))
         }
       }
     }
-  }
-  catch (error) {
+  } catch (error) {
     if (tabState.isCurrent() && version === requestVersion) {
       console.error(`${HOME_LOAD_LOG_PREFIX} 推荐接口请求失败`, {
         time: new Date().toLocaleString(),
@@ -1006,18 +1451,13 @@ async function getData(webRequestType: WebRecommendRequestType = 'refresh') {
       requestFailed.value = true
       noMoreContent.value = true
     }
-  }
-  finally {
-    if (tabState.isCurrent() && version === requestVersion) {
-      isLoading.value = false
-      emit('afterLoading')
-    }
+  } finally {
+    finishLoading()
   }
 }
 
 function loadMore(manual = false) {
-  if (!tabState.isCurrent())
-    return
+  if (!tabState.isCurrent()) return
   if (isWebRecommendationMode.value && isWebRiskCooldownActive()) {
     noMoreContent.value = true
     notifyWebRiskCooldown()
@@ -1026,12 +1466,12 @@ function loadMore(manual = false) {
 
   // 如果正在递归加载中，跳过外部触发的加载请求
   if (
-    !hasInitializedData.value
-    || isLoading.value
-    || noMoreContent.value
-    || isRecursiveLoading.value
-    || (!manual && requiresManualFilteredPaging.value)
-    || (!manual && !isDocumentVisible())
+    !hasInitializedData.value ||
+    isLoading.value ||
+    noMoreContent.value ||
+    isRecursiveLoading.value ||
+    (!manual && requiresManualFilteredPaging.value) ||
+    (!manual && !isDocumentVisible())
   ) {
     return
   }
@@ -1055,18 +1495,20 @@ function handleManualLoadMore() {
 }
 
 function initPageAction() {
-  if (!tabState.isCurrent())
-    return
+  if (!tabState.isCurrent()) return
   undoForwardState.value = hasBackState.value
     ? UndoForwardState.ShowUndo
-    : hasForwardState.value ? UndoForwardState.ShowForward : UndoForwardState.Hidden
+    : hasForwardState.value
+      ? UndoForwardState.ShowForward
+      : UndoForwardState.Hidden
 
   // VideoCardGrid owns infinite scrolling. Clear callbacks left by other kept-alive tabs.
   handleReachBottom.value = undefined
 
   handlePageRefresh.value = async () => {
-    if (isLoading.value)
-      return
+    // 仅在首屏/主动刷新且尚未产出卡片时拦截重复点击；
+    // 已有卡片展示时若仅处于后台翻页或视口补齐，允许用户主动刷新立即覆盖在途加载（#1577）。
+    if (isLoading.value && currentVideoList.value.length === 0) return
 
     // 根据当前模式保存数据
     if (isWebRecommendationMode.value) {
@@ -1091,14 +1533,15 @@ function initPageAction() {
 
       // 显示撤销按钮
       undoForwardState.value = UndoForwardState.ShowUndo
-    }
-    else if (settings.value.recommendationMode === 'app') {
+    } else if (settings.value.recommendationMode === 'app') {
       // APP 模式下保存刷新前的当前状态到后退缓存
       cachedAppVideoList.value = [...appVideoList.value]
+      cachedAppFeedIdx.value = appFeedIdx.value
       hasBackState.value = true
 
       // 清空前进状态（因为刷新会产生新的分支）
       forwardAppVideoList.value = []
+      forwardAppFeedIdx.value = 0
       hasForwardState.value = false
 
       // 显示撤销按钮
@@ -1140,18 +1583,22 @@ function initPageAction() {
         undoForwardState.value = UndoForwardState.Hidden
         resetFilteredFeedPagingState()
         consecutiveEmptyLoads.value = 0 // 重置空加载计数器
-      }
-      else if (settings.value.recommendationMode === 'app' && cachedAppVideoList.value.length > 0) {
+      } else if (
+        settings.value.recommendationMode === 'app' &&
+        cachedAppVideoList.value.length > 0
+      ) {
         // 滚动到页面顶部
         handleBackToTop()
 
         // APP模式下的后退操作
         // 保存当前数据到前进状态
         forwardAppVideoList.value = appVideoList.value
+        forwardAppFeedIdx.value = appFeedIdx.value
         hasForwardState.value = true
 
         // 恢复缓存的数据
         appVideoList.value = cachedAppVideoList.value
+        appFeedIdx.value = cachedAppFeedIdx.value
         cachedAppVideoList.value = []
 
         hasBackState.value = false
@@ -1196,18 +1643,22 @@ function initPageAction() {
         resetFilteredFeedPagingState()
         consecutiveEmptyLoads.value = 0 // 重置空加载计数器
         return true
-      }
-      else if (settings.value.recommendationMode === 'app' && forwardAppVideoList.value.length > 0) {
+      } else if (
+        settings.value.recommendationMode === 'app' &&
+        forwardAppVideoList.value.length > 0
+      ) {
         // 滚动到页面顶部
         handleBackToTop()
 
         // APP模式下的前进操作
         // 保存当前数据到后退状态
         cachedAppVideoList.value = appVideoList.value
+        cachedAppFeedIdx.value = appFeedIdx.value
         hasBackState.value = true
 
         // 恢复前进状态的数据
         appVideoList.value = forwardAppVideoList.value
+        appFeedIdx.value = forwardAppFeedIdx.value
         forwardAppVideoList.value = []
 
         // 标记为已经前进
@@ -1222,9 +1673,12 @@ function initPageAction() {
   }
 }
 
-async function getRecommendVideos(version = requestVersion, requestType: WebRecommendRequestType = 'refresh') {
-  if (!tabState.isCurrent() || version !== requestVersion)
-    return
+async function getRecommendVideos(
+  version = requestVersion,
+  requestType: WebRecommendRequestType = 'refresh',
+  onFinishLoading?: () => void,
+) {
+  if (!tabState.isCurrent() || version !== requestVersion) return
 
   const recommendationMode = settings.value.recommendationMode
   let canFillViewport = false
@@ -1243,17 +1697,24 @@ async function getRecommendVideos(version = requestVersion, requestType: WebReco
       return
     }
 
-    const beforeLoadCount = videoList.value.filter(video => video.item).length
-
     // 使用当前的 refreshIdx，只在成功时才递增
     const isLoadMoreRequest = requestType === 'loadMore'
-    const shouldUseNoCookieStoredFreshIdx = !isLoadMoreRequest && recommendationMode === 'webNoCookie' && settings.value.rememberNoCookieRecommendationState
-    const currentRefreshIdx = shouldUseNoCookieStoredFreshIdx ? getNoCookieNextFreshIdx() : refreshIdx.value
+    const shouldUseNoCookieStoredFreshIdx =
+      !isLoadMoreRequest &&
+      recommendationMode === 'webNoCookie' &&
+      settings.value.rememberNoCookieRecommendationState
+    const currentRefreshIdx = shouldUseNoCookieStoredFreshIdx
+      ? getNoCookieNextFreshIdx()
+      : refreshIdx.value
     const currentFreshIdx1h = getCurrentWebFreshIdx1h()
     const pageSize = isLoadMoreRequest ? WEB_LOAD_MORE_PAGE_SIZE : WEB_REFRESH_PAGE_SIZE
     const fetchRow = isLoadMoreRequest ? webFetchRow.value + WEB_FETCH_ROW_STEP : 1
     const currentLastShowlist = getLastShowlistFromGroups()
-    const lastShowlist = currentLastShowlist || (!isLoadMoreRequest && recommendationMode === 'webNoCookie' ? getNoCookieStoredLastShowlist() : '')
+    const lastShowlist =
+      currentLastShowlist ||
+      (!isLoadMoreRequest && recommendationMode === 'webNoCookie'
+        ? getNoCookieStoredLastShowlist()
+        : '')
 
     const requestOptions = {
       web_location: WEB_LOCATION,
@@ -1272,23 +1733,25 @@ async function getRecommendVideos(version = requestVersion, requestType: WebReco
       last_clicklist: webLastClicklist.value.join(',') || undefined,
     }
 
-    const primaryIdentity: WebRecommendationIdentity = recommendationMode === 'webNoCookie' ? 'webNoCookie' : 'web'
+    const primaryIdentity: WebRecommendationIdentity =
+      recommendationMode === 'webNoCookie' ? 'webNoCookie' : 'web'
     // Web 模式可以在带 Cookie 请求失败后降级为匿名推荐；无 Cookie 模式
     // 必须保持用户选择，不能反向携带登录 Cookie。
-    const requestIdentities: readonly WebRecommendationIdentity[] = primaryIdentity === 'web'
-      ? ['web', 'webNoCookie']
-      : ['webNoCookie']
+    const requestIdentities: readonly WebRecommendationIdentity[] =
+      primaryIdentity === 'web' ? ['web', 'webNoCookie'] : ['webNoCookie']
     let requestLog: RecommendRequestLogContext | undefined
     let response: forYouResult | undefined
     let successfulIdentity: WebRecommendationIdentity | undefined
     let hadRiskControlFailure = false
+    let requestFailure: RequestFailure | undefined
 
     for (const [identityIndex, identity] of requestIdentities.entries()) {
       const phase = identityIndex === 0 ? 'primary' : 'fallback'
       const retryDeadline = Date.now() + WEB_REQUEST_RETRY_WINDOW_MS
-      const requestRecommendVideos = identity === 'webNoCookie'
-        ? api.video.getNoCookieRecommendVideos
-        : api.video.getRecommendVideos
+      const requestRecommendVideos =
+        identity === 'webNoCookie'
+          ? api.video.getNoCookieRecommendVideos
+          : api.video.getRecommendVideos
 
       for (let attempt = 1; attempt <= WEB_REQUEST_MAX_ATTEMPTS_PER_IDENTITY; attempt++) {
         requestLog = createRecommendRequestLogContext(
@@ -1298,9 +1761,9 @@ async function getRecommendVideos(version = requestVersion, requestType: WebReco
 
         try {
           response = await requestRecommendVideos(requestOptions)
-        }
-        catch (error) {
+        } catch (error) {
           hadRiskControlFailure ||= isBilibiliRiskControl(error)
+          requestFailure = pickRequestFailure(requestFailure, classifyRequestFailure({ error }))
           logRecommendRequestFailure(requestLog, {
             ...getRecommendErrorLogDetails(error),
             phase,
@@ -1309,13 +1772,18 @@ async function getRecommendVideos(version = requestVersion, requestType: WebReco
           response = undefined
         }
 
-        if (!tabState.isCurrent() || version !== requestVersion || recommendationMode !== settings.value.recommendationMode)
+        if (
+          !tabState.isCurrent() ||
+          version !== requestVersion ||
+          recommendationMode !== settings.value.recommendationMode
+        )
           return
 
-        const hasItems = response?.code === 0
-          && response.data
-          && Array.isArray(response.data.item)
-          && response.data.item.length > 0
+        const hasItems =
+          response?.code === 0 &&
+          response.data &&
+          Array.isArray(response.data.item) &&
+          response.data.item.length > 0
 
         if (hasItems) {
           successfulIdentity = identity
@@ -1325,9 +1793,24 @@ async function getRecommendVideos(version = requestVersion, requestType: WebReco
         if (response) {
           const isRiskResponse = isBilibiliRiskControl(response)
           // 部分风控会伪装成 code=0 的空列表，同样按风控失败计数。
-          const isSuspiciousEmptyResponse = response.code === 0
-            && (!response.data || !Array.isArray(response.data.item) || response.data.item.length === 0)
+          const isSuspiciousEmptyResponse =
+            response.code === 0 &&
+            (!response.data ||
+              !Array.isArray(response.data.item) ||
+              response.data.item.length === 0)
           hadRiskControlFailure ||= isRiskResponse || isSuspiciousEmptyResponse
+          requestFailure = pickRequestFailure(requestFailure, classifyRequestFailure({ response }))
+          // code=0 的空列表后台不视为失败；带风控标记的响应后台已经记录。
+          if (isSuspiciousEmptyResponse && !isRiskResponse) {
+            recordPageApiFailure({
+              query:
+                identity === 'webNoCookie' ? 'getNoCookieRecommendVideos' : 'getRecommendVideos',
+              message: '推荐接口返回 code=0 但列表为空',
+              params: requestOptions,
+              response,
+              likelyRiskControl: true,
+            })
+          }
           logRecommendRequestFailure(requestLog, {
             code: response.code,
             message: response.message,
@@ -1341,23 +1824,38 @@ async function getRecommendVideos(version = requestVersion, requestType: WebReco
           })
         }
 
-        if (attempt >= WEB_REQUEST_MAX_ATTEMPTS_PER_IDENTITY || response?.code === 62011)
+        if (
+          attempt >= WEB_REQUEST_MAX_ATTEMPTS_PER_IDENTITY ||
+          response?.code === 62011 ||
+          requestFailure?.kind === 'hostPermission'
+        ) {
           break
+        }
 
         const remainingWindowMs = retryDeadline - Date.now()
-        const retryDelayMs = getRecommendRetryDelay(attempt, WEB_REQUEST_RETRY_BASE_DELAY_MS, remainingWindowMs)
-        if (retryDelayMs <= 0)
-          break
+        const retryDelayMs = getRecommendRetryDelay(
+          attempt,
+          WEB_REQUEST_RETRY_BASE_DELAY_MS,
+          remainingWindowMs,
+        )
+        if (retryDelayMs <= 0) break
         await waitForRecommendRetry(retryDelayMs)
-        if (!tabState.isCurrent() || version !== requestVersion || recommendationMode !== settings.value.recommendationMode)
+        if (
+          !tabState.isCurrent() ||
+          version !== requestVersion ||
+          recommendationMode !== settings.value.recommendationMode
+        )
           return
       }
 
-      if (successfulIdentity)
-        break
+      if (successfulIdentity || requestFailure?.kind === 'hostPermission') break
     }
 
-    if (!tabState.isCurrent() || version !== requestVersion || recommendationMode !== settings.value.recommendationMode)
+    if (
+      !tabState.isCurrent() ||
+      version !== requestVersion ||
+      recommendationMode !== settings.value.recommendationMode
+    )
       return
 
     if (!response || !requestLog || !successfulIdentity) {
@@ -1368,17 +1866,27 @@ async function getRecommendVideos(version = requestVersion, requestType: WebReco
 
       requestFailed.value = true
       noMoreContent.value = true
-      if (hadRiskControlFailure) {
+      // 后台断开、缺少站点访问权限或断网时请求根本没有到达 B 站，即使另一次尝试像风控也不进入风控冷却。
+      const isLocalFailure =
+        requestFailure?.kind === 'background' ||
+        requestFailure?.kind === 'hostPermission' ||
+        requestFailure?.kind === 'offline'
+      if (hadRiskControlFailure && !isLocalFailure) {
+        // 风控冷却有单独的提示
+        lastRecommendFailure.value = null
         stopWebRecommendationForRisk()
-      }
-      else {
-        toast.error(t('home.recommendations_retry'))
+      } else {
+        lastRecommendFailure.value = requestFailure ?? null
+        toast.error(
+          createRecommendationFailureToast(getRecommendFailureMessage(requestFailure, false)),
+        )
       }
       return
     }
 
     resetWebRiskRecoveryState()
     requestFailed.value = false
+    lastRecommendFailure.value = null
     noMoreContent.value = false
 
     if (response.code === 0) {
@@ -1388,46 +1896,36 @@ async function getRecommendVideos(version = requestVersion, requestType: WebReco
       if (isLoadMoreRequest) {
         webFetchRow.value = fetchRow
         webLoadMoreBrush.value++
-      }
-      else {
+      } else {
         webRefreshBrush.value++
       }
 
       const resData = [] as VideoItem[]
-      const existingIds = new Set<string>()
-      const activeWebFilter = hasActiveWebRecommendationFilter.value ? filterFunc.value : null
+      const existingIds = webRecommendationIndex.get(videoList.value).keys
+      const batchIds = new Set<string>()
+      const activeWebFilter = filterFunc.value
       let filteredBatchCandidateCount = 0
       let filteredBatchKeptCount = 0
 
-      videoList.value.forEach((video) => {
-        if (video.item)
-          existingIds.add(getWebVideoKey(video.item))
-      })
-
       response.data.item.forEach((item: VideoItem) => {
         // 过滤掉广告卡片
-        if (item.goto === 'ad')
-          return
+        if (item.goto === 'ad') return
 
         // 过滤掉缺少必要字段的数据（owner 或 stat 为 null）
-        if (!item.owner || !item.stat)
-          return
+        if (!item.owner || !item.stat) return
 
         const passesSettingsFilter = !activeWebFilter || activeWebFilter(item)
         if (activeWebFilter && isValidWebRecommendationVideo(item)) {
           filteredBatchCandidateCount++
-          if (passesSettingsFilter)
-            filteredBatchKeptCount++
+          if (passesSettingsFilter) filteredBatchKeptCount++
           recordFilteredFeedCandidate(passesSettingsFilter)
         }
 
         const itemKey = getWebVideoKey(item)
-        if (existingIds.has(itemKey))
-          return
+        if (existingIds.has(itemKey) || batchIds.has(itemKey)) return
 
-        existingIds.add(itemKey)
-        if (!passesSettingsFilter)
-          return
+        batchIds.add(itemKey)
+        if (!passesSettingsFilter) return
 
         resData.push(item)
       })
@@ -1439,44 +1937,17 @@ async function getRecommendVideos(version = requestVersion, requestType: WebReco
       const showlistGroup = buildLastShowlistGroup(response.data.item)
       webShowlistGroups.value = showlistGroup ? [showlistGroup] : []
 
-      // when videoList has length property, it means it is the first time to load
-      if (!beforeLoadCount) {
-        videoList.value = resData.map(item => ({
-          uniqueId: getWebVideoKey(item),
-          item,
-          displayData: transformWebVideo(item),
-        }))
-      }
-      else {
-        resData.forEach((item) => {
-          // If the `filterFunc` is unset, indicating that the user hasn't specified the filter,
-          // skep the `findFirstEmptyItemIndex` check to enhance the performance
-          if (!filterFunc.value) {
-            videoList.value.push({
-              uniqueId: getWebVideoKey(item),
-              item,
-              displayData: transformWebVideo(item),
-            })
-          }
-          else {
-            const findFirstEmptyItemIndex = videoList.value.findIndex(video => !video.item)
-            if (findFirstEmptyItemIndex !== -1) {
-              videoList.value[findFirstEmptyItemIndex] = {
-                uniqueId: getWebVideoKey(item),
-                item,
-                displayData: transformWebVideo(item),
-              }
-            }
-            else {
-              videoList.value.push({
-                uniqueId: getWebVideoKey(item),
-                item,
-                displayData: transformWebVideo(item),
-              })
-            }
-          }
-        })
-      }
+      // 一次性构建新卡片并整体替换 shallowRef 数组，避免逐条 push 触发多次响应式通知。
+      const newElements: VideoElement[] = resData.map((item) => ({
+        uniqueId: getWebVideoKey(item),
+        item,
+        displayData: transformWebVideo(item),
+      }))
+      videoList.value = webRecommendationIndex.append(
+        videoList.value,
+        newElements,
+        Boolean(activeWebFilter),
+      )
 
       saveNoCookieRecommendationState(
         showlistGroup,
@@ -1484,26 +1955,21 @@ async function getRecommendVideos(version = requestVersion, requestType: WebReco
         shouldUseNoCookieStoredFreshIdx ? currentRefreshIdx + 1 : undefined,
       )
 
-      // 检查是否成功添加了新内容
-      const afterLoadCount = videoList.value.filter(video => video.item).length
-      if (afterLoadCount > beforeLoadCount) {
+      if (newElements.length > 0) {
         // 成功加载了新内容，重置空加载计数器
         consecutiveEmptyLoads.value = 0
-      }
-      else {
+      } else {
         // 没有加载到新内容，增加空加载计数器
         consecutiveEmptyLoads.value++
       }
       canFillViewport = true
-    }
-    else if (response.code === 62011) {
+    } else if (response.code === 62011) {
       logRecommendRequestFailure(requestLog, {
         code: response.code,
         message: response.message,
       })
       needToLoginFirst.value = true
-    }
-    else {
+    } else {
       // 其他错误码也应该停止加载，避免无限重试
       logRecommendRequestFailure(requestLog, {
         code: response.code,
@@ -1512,34 +1978,46 @@ async function getRecommendVideos(version = requestVersion, requestType: WebReco
       requestFailed.value = true
       noMoreContent.value = true
     }
-  }
-  finally {
-    if (tabState.isCurrent() && canFillViewport && version === requestVersion && recommendationMode === settings.value.recommendationMode) {
-      const filledItems = videoList.value.filter(video => video.item)
-      videoList.value = filledItems
+  } finally {
+    if (
+      tabState.isCurrent() &&
+      canFillViewport &&
+      version === requestVersion &&
+      recommendationMode === settings.value.recommendationMode
+    ) {
+      const filledItems = videoList.value
 
-      if (!needToLoginFirst.value && !noMoreContent.value) {
+      // 首屏已填满且已有真实卡片时，后续 loadMore 无需等待下一帧重读布局，
+      // 同步结束 loading 状态，避免跨 await 微任务边界把列表更新与 isLoading=false 拆成两次重渲染。
+      const needsViewportFillCheck =
+        !needToLoginFirst.value &&
+        !noMoreContent.value &&
+        (!hasFilledRecommendationViewport.value || filledItems.length < 1)
+      if (!needsViewportFillCheck) {
+        onFinishLoading?.()
+      } else {
         await nextTick()
 
-        const hasScrollbar = await haveScrollbar()
+        const viewportFilled = await checkRecommendationViewportFilled(filledItems.length)
         if (tabState.isCurrent() && version === requestVersion) {
-          markRecommendationViewportFilled(hasScrollbar)
-          if (!hasScrollbar || filledItems.length < PAGE_SIZE || filledItems.length < 1) {
+          markRecommendationViewportFilled(viewportFilled)
+          if (!viewportFilled || filledItems.length < 1) {
             if (
-              !hasActiveRecommendationFilter.value
-              && isDocumentVisible()
-              && consecutiveEmptyLoads.value < MAX_EMPTY_LOADS
+              !hasActiveRecommendationFilter.value &&
+              isDocumentVisible() &&
+              consecutiveEmptyLoads.value < MAX_EMPTY_LOADS
             ) {
               // 设置递归加载锁，防止 VideoCardGrid 触发额外的 loadMore
               isRecursiveLoading.value = true
               try {
                 await getRecommendVideos(version, 'loadMore')
+              } finally {
+                if (version === requestVersion) isRecursiveLoading.value = false
               }
-              finally {
-                isRecursiveLoading.value = false
-              }
-            }
-            else if (!hasActiveRecommendationFilter.value && consecutiveEmptyLoads.value >= MAX_EMPTY_LOADS) {
+            } else if (
+              !hasActiveRecommendationFilter.value &&
+              consecutiveEmptyLoads.value >= MAX_EMPTY_LOADS
+            ) {
               noMoreContent.value = true
             }
           }
@@ -1552,9 +2030,9 @@ async function getRecommendVideos(version = requestVersion, requestType: WebReco
 async function getAppRecommendVideos(
   version = requestVersion,
   requestType: WebRecommendRequestType = 'refresh',
+  onFinishLoading?: () => void,
 ) {
-  if (!tabState.isCurrent() || version !== requestVersion)
-    return
+  if (!tabState.isCurrent() || version !== requestVersion) return
 
   const recommendationMode = settings.value.recommendationMode
 
@@ -1577,7 +2055,7 @@ async function getAppRecommendVideos(
     return
   }
 
-  if (!await ensureFreshAppAccessToken()) {
+  if (!(await ensureFreshAppAccessToken())) {
     console.error(`${HOME_LOAD_LOG_PREFIX} 推荐接口请求失败`, {
       time: new Date().toLocaleString(),
       mode: recommendationMode,
@@ -1588,57 +2066,83 @@ async function getAppRecommendVideos(
     return
   }
 
-  if (!tabState.isCurrent() || version !== requestVersion || recommendationMode !== settings.value.recommendationMode)
+  if (
+    !tabState.isCurrent() ||
+    version !== requestVersion ||
+    recommendationMode !== settings.value.recommendationMode
+  )
     return
 
   const batchesToLoad = APP_LOAD_BATCHES.value
   const beforeLoadCount = appVideoList.value.length
   let filteredBatchCandidateCount = 0
   let filteredBatchKeptCount = 0
-  const seenCandidateIds = new Set(
-    appVideoList.value
-      .flatMap(video => video.item ? getAppVideoKeys(video.item) : []),
-  )
+  // 当前列表与之前刷新展示过的推荐都视为已出现，避免同一视频重复展示
+  const seenCandidateIds = new Set(appRecentShownKeys.value)
+  const locale =
+    settings.value.language === LanguageType.Mandarin_TW ||
+    settings.value.language === LanguageType.Cantonese
+      ? 'zh-Hant_TW'
+      : 'zh-Hans_CN'
 
   // 加载多个批次
   for (let batch = 0; batch < batchesToLoad; batch++) {
     try {
-      // 获取最后一个视频的idx用于请求下一批
-      const lastIdx = appVideoList.value.length > 0 && appVideoList.value[appVideoList.value.length - 1].item
-        ? appVideoList.value[appVideoList.value.length - 1].item!.idx
-        : 1
+      const idx = appFeedIdx.value
       const retryDeadline = Date.now() + APP_REQUEST_RETRY_WINDOW_MS
       let requestLog: RecommendRequestLogContext | undefined
       let response: AppForYouResult | undefined
+      let requestFailure: RequestFailure | undefined
 
       for (let attempt = 1; attempt <= APP_REQUEST_MAX_ATTEMPTS; attempt++) {
         requestLog = createRecommendRequestLogContext(recommendationMode, requestType)
         try {
-          response = await api.video.getAppRecommendVideos({
+          response = await requestAppClient('feedIndex', {
+            ...APP_FEED_PARAMS,
+            column: settings.value.appRecommendationColumn === 'double' ? 2 : 1,
             access_key: appAuthTokens.value.accessToken,
-            s_locale: settings.value.language === LanguageType.Mandarin_TW || settings.value.language === LanguageType.Cantonese ? 'zh-Hant_TW' : 'zh-Hans_CN',
-            c_locate: settings.value.language === LanguageType.Mandarin_TW || settings.value.language === LanguageType.Cantonese ? 'zh-Hant_TW' : 'zh-Hans_CN',
-            appkey: TVAppKey.appkey,
-            idx: lastIdx,
+            c_locale: locale,
+            s_locale: locale,
+            idx,
+            pull: idx === 0,
           })
-        }
-        catch (error) {
+        } catch (error) {
+          requestFailure = pickRequestFailure(
+            requestFailure,
+            classifyRequestFailure({ error }, 'items'),
+          )
           logRecommendRequestFailure(requestLog, { error, attempt })
           response = undefined
         }
 
-        if (!tabState.isCurrent() || version !== requestVersion || recommendationMode !== settings.value.recommendationMode)
+        if (
+          !tabState.isCurrent() ||
+          version !== requestVersion ||
+          recommendationMode !== settings.value.recommendationMode
+        )
           return
 
-        const hasItems = response?.code === 0
-          && response.data
-          && Array.isArray(response.data.items)
-          && response.data.items.length > 0
+        const hasItems =
+          response?.code === 0 &&
+          response.data &&
+          Array.isArray(response.data.items) &&
+          response.data.items.length > 0
 
-        if (hasItems || response?.code === 62011)
-          break
+        if (hasItems || response?.code === 62011) break
 
         if (response) {
+          requestFailure = pickRequestFailure(
+            requestFailure,
+            classifyRequestFailure({ response }, 'items'),
+          )
+          if (response.code === 0) {
+            recordPageApiFailure({
+              query: 'feedIndex',
+              message: 'App 推荐接口返回 code=0 但列表为空',
+              params: { idx, column: settings.value.appRecommendationColumn },
+              response,
+            })
+          }
           logRecommendRequestFailure(requestLog, {
             code: response.code,
             message: response.message,
@@ -1647,92 +2151,109 @@ async function getAppRecommendVideos(
           })
         }
 
-        if (attempt >= APP_REQUEST_MAX_ATTEMPTS)
-          break
+        if (attempt >= APP_REQUEST_MAX_ATTEMPTS || requestFailure?.kind === 'hostPermission') break
 
         const remainingWindowMs = retryDeadline - Date.now()
-        const retryDelayMs = getRecommendRetryDelay(attempt, APP_REQUEST_RETRY_BASE_DELAY_MS, remainingWindowMs)
-        if (retryDelayMs <= 0)
-          break
+        const retryDelayMs = getRecommendRetryDelay(
+          attempt,
+          APP_REQUEST_RETRY_BASE_DELAY_MS,
+          remainingWindowMs,
+        )
+        if (retryDelayMs <= 0) break
         await waitForRecommendRetry(retryDelayMs)
-        if (!tabState.isCurrent() || version !== requestVersion || recommendationMode !== settings.value.recommendationMode)
+        if (
+          !tabState.isCurrent() ||
+          version !== requestVersion ||
+          recommendationMode !== settings.value.recommendationMode
+        )
           return
       }
 
-      if (!tabState.isCurrent() || version !== requestVersion || recommendationMode !== settings.value.recommendationMode)
+      if (
+        !tabState.isCurrent() ||
+        version !== requestVersion ||
+        recommendationMode !== settings.value.recommendationMode
+      )
         return
 
       if (!response || !requestLog)
-        throw new Error('App 推荐接口连续请求失败')
+        throw new RequestFailureError(
+          'App 推荐接口连续请求失败',
+          requestFailure ?? { kind: 'unknown' },
+        )
 
-      if (response.code === 0 && (!response.data || !Array.isArray(response.data.items) || response.data.items.length === 0))
-        throw new Error('App 推荐接口连续返回空数据')
+      if (
+        response.code === 0 &&
+        (!response.data || !Array.isArray(response.data.items) || response.data.items.length === 0)
+      )
+        throw new RequestFailureError(
+          'App 推荐接口连续返回空数据',
+          requestFailure ?? { kind: 'empty' },
+        )
 
       if (response.code === 0) {
-        const activeAppFilter = hasActiveAppRecommendationFilter.value ? appFilterFunc.value : null
+        // 无论本批是否有可展示的卡片，都推进游标，下次请求下一页
+        appFeedIdx.value = idx + 1
+        const activeAppFilter = appFilterFunc.value
 
-        response.data.items.forEach((item: AppVideoItem) => {
-          // Remove banner & ad cards
-          if (item.card_type.includes('banner') || item.card_type === 'cm_v1')
+        const existingIds = appRecommendationIndex.get(appVideoList.value).keys
+        const batchItems: AppVideoElement[] = []
+        response.data.items.forEach((rawItem: AppVideoItem) => {
+          const item = normalizeAppVideoItem(rawItem)
+          // 移除横幅、广告与无效卡片
+          if (!isValidAppRecommendationVideo(item)) return
+
+          const videoKeys = getAppVideoKeys(item)
+          if (
+            !videoKeys.length ||
+            videoKeys.some((key) => existingIds.has(key) || seenCandidateIds.has(key))
+          )
             return
-
-          // 过滤掉没有有效 ID 的视频（既没有 aid 也没有 bvid）
-          const hasValidId = (item.args?.aid && item.args.aid > 0) || (item.bvid && item.bvid.trim() !== '')
-          if (!hasValidId)
-            return
-
-          const passesSettingsFilter = !activeAppFilter || activeAppFilter(item)
-          if (activeAppFilter && isValidAppRecommendationVideo(item)) {
-            filteredBatchCandidateCount++
-            if (passesSettingsFilter)
-              filteredBatchKeptCount++
-            recordFilteredFeedCandidate(passesSettingsFilter)
-          }
+          videoKeys.forEach((key) => seenCandidateIds.add(key))
 
           if (activeAppFilter) {
-            const videoKeys = getAppVideoKeys(item)
-            if (!videoKeys.length || videoKeys.some(key => seenCandidateIds.has(key)))
-              return
-
-            videoKeys.forEach(key => seenCandidateIds.add(key))
-            if (!passesSettingsFilter)
-              return
-          }
-          else {
-            // Keep the unfiltered recommendation path's existing duplicate semantics.
-            const isDuplicate = appVideoList.value.some(video =>
-              video.item && (video.item.args?.aid === item.args?.aid || video.item.bvid === item.bvid),
-            )
-            if (isDuplicate)
-              return
+            // 推荐理由标为「竖屏」但 uri 尺寸未体现竖屏的视频，同样按竖屏视频过滤
+            const passesSettingsFilter =
+              activeAppFilter(item) &&
+              !(settings.value.filterOutVerticalVideos && isAppVerticalVideo(item))
+            filteredBatchCandidateCount++
+            if (passesSettingsFilter) filteredBatchKeptCount++
+            recordFilteredFeedCandidate(passesSettingsFilter)
+            if (!passesSettingsFilter) return
           }
 
-          const videoId = item.args?.aid || item.bvid
-          appVideoList.value.push({
-            uniqueId: `${videoId || item.idx}`,
+          batchItems.push({
+            uniqueId: videoKeys[0],
             item,
             displayData: transformAppVideo(item),
           })
         })
-      }
-      else if (response.code === 62011) {
+        if (batchItems.length > 0) {
+          appVideoList.value = appRecommendationIndex.append(appVideoList.value, batchItems)
+        }
+      } else if (response.code === 62011) {
         logRecommendRequestFailure(requestLog, {
           code: response.code,
           message: response.message,
         })
         needToLoginFirst.value = true
         break
-      }
-      else {
+      } else {
         logRecommendRequestFailure(requestLog, {
           code: response.code,
           message: response.message,
         })
-        throw new Error(`App 推荐接口返回错误：${response.code} ${response.message || ''}`.trim())
+        throw new RequestFailureError(
+          `App 推荐接口返回错误：${response.code} ${response.message || ''}`.trim(),
+          requestFailure ?? classifyRequestFailure({ response }, 'items'),
+        )
       }
-    }
-    catch (error) {
-      if (!tabState.isCurrent() || version !== requestVersion || recommendationMode !== settings.value.recommendationMode)
+    } catch (error) {
+      if (
+        !tabState.isCurrent() ||
+        version !== requestVersion ||
+        recommendationMode !== settings.value.recommendationMode
+      )
         return
 
       requestFailed.value = true
@@ -1741,7 +2262,11 @@ async function getAppRecommendVideos(
   }
 
   // 检查是否成功添加了新内容
-  if (!tabState.isCurrent() || version !== requestVersion || recommendationMode !== settings.value.recommendationMode)
+  if (
+    !tabState.isCurrent() ||
+    version !== requestVersion ||
+    recommendationMode !== settings.value.recommendationMode
+  )
     return
 
   recordFilteredFeedBatch(filteredBatchCandidateCount, filteredBatchKeptCount)
@@ -1750,53 +2275,102 @@ async function getAppRecommendVideos(
   if (afterLoadCount > beforeLoadCount) {
     // 成功加载了新内容，重置空加载计数器
     appConsecutiveEmptyLoads.value = 0
-  }
-  else {
+  } else {
     // 没有加载到新内容，增加空加载计数器
     appConsecutiveEmptyLoads.value++
   }
 
   if (!needToLoginFirst.value) {
-    await nextTick()
-
     let shouldContinue = false
-    const hasScrollbar = await haveScrollbar()
-    if (!tabState.isCurrent() || version !== requestVersion)
-      return
-    markRecommendationViewportFilled(hasScrollbar)
+    if (!hasFilledRecommendationViewport.value || appVideoList.value.length < 1) {
+      await nextTick()
 
-    if (!hasScrollbar || appVideoList.value.length < PAGE_SIZE) {
-      shouldContinue = true
-    }
-    else if (scrollLoadStartLength.value > 0) {
-      const loadedCount = appVideoList.value.length - scrollLoadStartLength.value
-      if (loadedCount < PAGE_SIZE) {
+      const viewportFilled = await checkRecommendationViewportFilled(appVideoList.value.length)
+      if (!tabState.isCurrent() || version !== requestVersion) return
+      markRecommendationViewportFilled(viewportFilled)
+
+      if (!viewportFilled || appVideoList.value.length < 1) {
         shouldContinue = true
       }
-      else {
+    } else if (scrollLoadStartLength.value > 0) {
+      const loadedCount = appVideoList.value.length - scrollLoadStartLength.value
+      if (loadedCount < APP_SCROLL_LOAD_PAGE_SIZE) {
+        shouldContinue = true
+      } else {
         scrollLoadStartLength.value = 0
       }
     }
 
     if (
-      shouldContinue
-      && !hasActiveRecommendationFilter.value
-      && isDocumentVisible()
-      && appConsecutiveEmptyLoads.value < MAX_EMPTY_LOADS
+      shouldContinue &&
+      !hasActiveRecommendationFilter.value &&
+      isDocumentVisible() &&
+      appConsecutiveEmptyLoads.value < MAX_EMPTY_LOADS
     ) {
       // 设置递归加载锁，防止 VideoCardGrid 触发额外的 loadMore
       isRecursiveLoading.value = true
       try {
         await getAppRecommendVideos(version, requestType)
+      } finally {
+        if (version === requestVersion) isRecursiveLoading.value = false
       }
-      finally {
-        isRecursiveLoading.value = false
-      }
-    }
-    else if (!hasActiveRecommendationFilter.value && appConsecutiveEmptyLoads.value >= MAX_EMPTY_LOADS) {
+    } else if (
+      !hasActiveRecommendationFilter.value &&
+      appConsecutiveEmptyLoads.value >= MAX_EMPTY_LOADS
+    ) {
       noMoreContent.value = true
+      onFinishLoading?.()
+    } else {
+      onFinishLoading?.()
     }
   }
+}
+
+// 从视口内第一张可播放的卡片开始，避免重复播放已经滑过的推荐
+function getFirstVisibleImmersiveKey(): string | undefined {
+  const playableKeys = new Set(immersiveItems.value.map((item) => item.key))
+  const viewportHeight = window.innerHeight
+  const slots = Array.from(
+    forYouRootRef.value?.querySelectorAll<HTMLElement>('.video-card-slot[data-index]') ?? [],
+  )
+  const visibleIndexes = slots
+    .filter((slot) => {
+      const rect = slot.getBoundingClientRect()
+      return rect.bottom > 0 && rect.top < viewportHeight
+    })
+    .map((slot) => Number(slot.dataset.index))
+    .filter(Number.isInteger)
+  if (!visibleIndexes.length) return undefined
+
+  const list = currentVideoList.value
+  for (let index = Math.min(...visibleIndexes); index < list.length; index++) {
+    const key = list[index]?.uniqueId
+    if (key && playableKeys.has(key)) return key
+  }
+  return undefined
+}
+
+function openImmersiveMode() {
+  if (isImmersiveModeOpen.value) return
+  immersiveInitialKey.value = getFirstVisibleImmersiveKey()
+  isImmersiveModeOpen.value = true
+  if (!hasInitializedData.value && !isLoading.value) void initData()
+}
+
+function closeImmersiveMode() {
+  isImmersiveModeOpen.value = false
+}
+
+function handleImmersiveLoadMore() {
+  // 沉浸式由用户逐条切换驱动，等同手动加载，不受过滤分页与可见性限制
+  loadMore(true)
+}
+
+function handleImmersivePlay(key: string) {
+  const element = currentVideoList.value.find((item) => item.uniqueId === key)
+  if (!element) return
+  markWebRecommendationExposed(element)
+  recordWebRecommendationClick(element)
 }
 
 function jumpToLoginPage() {
@@ -1806,6 +2380,7 @@ function jumpToLoginPage() {
 // 修改 defineExpose，暴露重置方法和撤销方法
 defineExpose({
   initData,
+  openImmersiveMode,
   undoRefresh: () => {
     handleUndoRefresh.value?.()
   },
@@ -1813,8 +2388,7 @@ defineExpose({
     handleForwardRefresh.value?.()
   },
   canGoBack: () => {
-    if (isWebRecommendationMode.value)
-      return hasBackState.value && cachedVideoList.value.length > 0
+    if (isWebRecommendationMode.value) return hasBackState.value && cachedVideoList.value.length > 0
     else if (settings.value.recommendationMode === 'app')
       return hasBackState.value && cachedAppVideoList.value.length > 0
     return false
@@ -1827,10 +2401,18 @@ defineExpose({
     return false
   },
 })
+
+function getItemDisplayData(item: VideoElement | AppVideoElement) {
+  return item.displayData
+}
+
+function getItemKey(item: VideoElement | AppVideoElement) {
+  return item.uniqueId
+}
 </script>
 
 <template>
-  <div>
+  <div ref="forYouRootRef">
     <VideoCardGrid
       v-if="!needToLoginFirst"
       :items="currentVideoList"
@@ -1839,8 +2421,10 @@ defineExpose({
       :no-more-content="noMoreContent"
       :need-to-login-first="needToLoginFirst"
       :request-failed="requestFailed"
-      :transform-item="(item: VideoElement | AppVideoElement) => item.displayData"
-      :get-item-key="(item: VideoElement | AppVideoElement, index?: number) => `${item.uniqueId}-${index ?? 0}`"
+      :request-failed-description="requestFailedDescription"
+      :error-report-source="errorReportSource"
+      :transform-item="getItemDisplayData"
+      :get-item-key="getItemKey"
       :video-type="isWebRecommendationMode ? 'rcmd' : 'appRcmd'"
       :card-exposure-handler="markWebRecommendationExposed"
       :card-click-observer="recordWebRecommendationClick"
@@ -1866,11 +2450,17 @@ defineExpose({
     <Empty
       v-if="needToLoginFirst"
       mt-6
-      :description="$t(isWebRecommendationMode ? 'common.please_log_in_first' : 'home.app_authorization_required')"
+      :description="
+        $t(
+          isWebRecommendationMode
+            ? 'common.please_log_in_first'
+            : 'home.app_authorization_required',
+        )
+      "
     >
       <Button
         type="primary"
-        @click="isWebRecommendationMode ? jumpToLoginPage() : showAppAuthorizationDialog = true"
+        @click="isWebRecommendationMode ? jumpToLoginPage() : (showAppAuthorizationDialog = true)"
       >
         {{ $t(isWebRecommendationMode ? 'common.login' : 'home.reauthorize_app') }}
       </Button>
@@ -1879,6 +2469,17 @@ defineExpose({
     <AppAuthorizationDialog
       v-if="showAppAuthorizationDialog"
       @close="showAppAuthorizationDialog = false"
+    />
+
+    <ImmersiveFeed
+      v-if="isImmersiveModeOpen"
+      :items="immersiveItems"
+      :initial-key="immersiveInitialKey"
+      :loading="isLoading"
+      :no-more-content="noMoreContent"
+      @close="closeImmersiveMode"
+      @load-more="handleImmersiveLoadMore"
+      @play="handleImmersivePlay"
     />
   </div>
 </template>
