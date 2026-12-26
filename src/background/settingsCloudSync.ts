@@ -1,5 +1,6 @@
 import browser from 'webextension-polyfill'
 
+import { PERSONAL_EDGE_ID } from '~/constants/personalEdge'
 import { onMessage } from '~/utils/messaging'
 import type {
   SettingsCloudSyncEnableResponse,
@@ -46,6 +47,7 @@ import {
   hasLegacyCloudSyncMeta,
   normalizeSettingsCloudSyncMeta,
   SETTINGS_CLOUD_SYNC_META_KEY,
+  SETTINGS_STORAGE_KEY,
   SETTINGS_STORAGE_META_KEY,
 } from '~/utils/settingsStorageProtocol'
 
@@ -98,6 +100,7 @@ let enabled = false
 let ready = false
 let generation = 0
 let preferenceGeneration = 0
+let waitingForPersonalSettings = false
 let restartAfterInitialization = false
 let legacyV1MigrationCleanupPending = false
 let flushInProgress = false
@@ -1002,6 +1005,7 @@ function handleLocalChanges(
 
   const preferenceChange = changes[SETTINGS_CLOUD_SYNC_ENABLED_KEY]
   if (preferenceChange) {
+    waitingForPersonalSettings = false
     preferenceGeneration++
     updateCloudSyncPreference(preferenceChange.newValue)
   }
@@ -1051,7 +1055,16 @@ function handleSyncChanges(
   changes: Record<string, browser.Storage.StorageChange>,
   areaName: string,
 ) {
-  if (areaName !== 'sync' || !enabled) return
+  if (areaName !== 'sync') return
+  if (!enabled) {
+    // 换机时 Edge 也可能在扩展安装后才陆续下发同步记录。
+    if (
+      waitingForPersonalSettings &&
+      Object.keys(changes).some((key) => key.startsWith(SETTINGS_CLOUD_SYNC_NAMESPACE_PREFIX))
+    )
+      checkPersonalSettings()
+    return
+  }
 
   const affectedFields = new Set<string>()
   let hasRelevantChange = false
@@ -1153,6 +1166,40 @@ async function handleEnableSettingsCloudSync(
   }
 }
 
+/** 仅为个人包的全新安装接入已有云端。手动关闭、旧设置和本地修改均优先。 */
+function checkPersonalSettings() {
+  void readSettingsCloudSyncStatus()
+    .then(async (status) => {
+      if (status.state !== 'compatible' || !waitingForPersonalSettings) return
+
+      // 云端读取期间用户可能已修改设置，写入前重新检查本机状态。
+      const stored = await browser.storage.local.get([
+        SETTINGS_CLOUD_SYNC_ENABLED_KEY,
+        SETTINGS_STORAGE_KEY,
+        SETTINGS_STORAGE_META_KEY,
+        SETTINGS_CLOUD_SYNC_META_KEY,
+        'momentsPinnedGroups',
+      ])
+      if (!waitingForPersonalSettings || enabled || messageEnableInProgress) return
+      waitingForPersonalSettings = false
+      const meta = normalizeSettingsCloudSyncMeta(
+        stored[SETTINGS_CLOUD_SYNC_META_KEY] ?? stored[SETTINGS_STORAGE_META_KEY],
+      )
+      if (
+        hasOwn(stored, SETTINGS_CLOUD_SYNC_ENABLED_KEY) ||
+        hasOwn(stored, SETTINGS_STORAGE_KEY) ||
+        hasOwn(stored, 'momentsPinnedGroups') ||
+        meta.cloudSyncInitialized ||
+        Object.keys(meta.fieldVersions).length
+      )
+        return
+
+      // 复用正常启动和失败回滚。auto 会保留初始化期间刚刚发生的本地编辑。
+      await handleEnableSettingsCloudSync({ mode: 'auto' })
+    })
+    .catch((error) => logCloudSyncError('Failed to check for personal settings:', error))
+}
+
 export function setupSettingsCloudSync() {
   if (initialized) return
 
@@ -1166,8 +1213,16 @@ export function setupSettingsCloudSync() {
   void browser.storage.local
     .get(SETTINGS_CLOUD_SYNC_ENABLED_KEY)
     .then((stored) => {
-      if (initialPreferenceGeneration === preferenceGeneration)
-        updateCloudSyncPreference(stored[SETTINGS_CLOUD_SYNC_ENABLED_KEY])
+      if (initialPreferenceGeneration !== preferenceGeneration) return
+      updateCloudSyncPreference(stored[SETTINGS_CLOUD_SYNC_ENABLED_KEY])
+      if (
+        !hasOwn(stored, SETTINGS_CLOUD_SYNC_ENABLED_KEY) &&
+        browser.runtime.id === PERSONAL_EDGE_ID &&
+        Object.hasOwn(browser.runtime.getManifest(), 'key')
+      ) {
+        waitingForPersonalSettings = true
+        checkPersonalSettings()
+      }
     })
     .catch((error) => logCloudSyncError('Failed to read settings cloud sync preference:', error))
 }

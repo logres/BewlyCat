@@ -1,9 +1,12 @@
 import fs from 'fs-extra'
 
 import { getManifest } from '../src/manifest.ts'
+import { readPersonalEdgeKey } from './personalEdge.ts'
 import { isFirefox, isSafari, log, r } from './utils.ts'
 
 export async function writeManifest() {
+  const key = await readPersonalEdgeKey()
+  const manifest = await getManifest()
   await fs.writeJSON(
     r(
       isFirefox
@@ -12,7 +15,7 @@ export async function writeManifest() {
           ? 'extension-safari/manifest.json'
           : 'extension/manifest.json',
     ),
-    await getManifest(),
+    key ? { ...manifest, key } : manifest,
     { spaces: 2 },
   )
   log('pre', 'write manifest.json')
