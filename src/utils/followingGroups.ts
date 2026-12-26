@@ -20,6 +20,9 @@ export interface FollowingGroupsResult {
   data?: FollowingGroup[]
 }
 
+export type MomentsPinnedGroup = Pick<FollowingGroup, 'tagid' | 'name'>
+export const MAX_MOMENTS_PINNED_GROUPS = 2
+
 const DEFAULT_FOLLOWING_GROUP_ID = 0
 const SPECIAL_FOLLOWING_GROUP_ID = -10
 const QUIET_FOLLOWING_GROUP_ID = -2
@@ -41,6 +44,29 @@ export function getValidFollowingGroupIds(groups: readonly FollowingGroup[]): Se
 
 export function isSystemFollowingGroupId(id: number): boolean {
   return SYSTEM_FOLLOWING_GROUP_IDS.has(id)
+}
+
+/** 保留固定顺序，只存 ID 和名称。空数组表示取消全部固定，null 表示数据无效。 */
+export function normalizeMomentsPinnedGroups(value: unknown): MomentsPinnedGroup[] | null {
+  if (!Array.isArray(value)) return null
+
+  const groups: MomentsPinnedGroup[] = []
+  for (const item of value) {
+    if (!item || typeof item !== 'object') continue
+    const { tagid, name } = item as Partial<MomentsPinnedGroup>
+    if (
+      typeof tagid !== 'number' ||
+      !Number.isSafeInteger(tagid) ||
+      (tagid < 0 && !isSystemFollowingGroupId(tagid)) ||
+      typeof name !== 'string' ||
+      !name.trim() ||
+      groups.some((group) => group.tagid === tagid)
+    )
+      continue
+    groups.push({ tagid, name: name.trim() })
+    if (groups.length === MAX_MOMENTS_PINNED_GROUPS) break
+  }
+  return value.length > 0 && groups.length === 0 ? null : groups
 }
 
 export function normalizeFollowingGroupIds(

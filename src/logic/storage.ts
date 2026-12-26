@@ -1,3 +1,4 @@
+import { computed } from 'vue'
 import browser from 'webextension-polyfill'
 
 import { useSettingsStorage } from '~/composables/useSettingsStorage'
@@ -25,6 +26,8 @@ import {
   COMMENT_STATIC_FILTER_DEFAULT_PRESETS,
   normalizeCommentStaticFilterPresets,
 } from '~/utils/commentStaticFilter'
+import type { MomentsPinnedGroup } from '~/utils/followingGroups'
+import { normalizeMomentsPinnedGroups } from '~/utils/followingGroups'
 import { MOBILE_LIST_LAYOUT_BREAKPOINT, normalizeListLayoutBreakpoint } from '~/utils/gridLayout'
 import { normalizeKeyboardVolumeStep } from '~/utils/keyboardVolume'
 import {
@@ -90,21 +93,8 @@ export const momentsPinnedUsers = useStorageLocal<MomentsPinnedUser[]>('momentsP
   writeDefaults: false,
 })
 
-export interface MomentsPinnedGroup {
-  tagid: number
-  name: string
-}
-
-export const MAX_MOMENTS_PINNED_GROUPS = 2
-
-/** Bewly 动态页的固定关注分组（最多 2 个）；仅保存在本地。 */
-export const momentsPinnedGroups = useStorageLocal<MomentsPinnedGroup[]>(
-  'momentsPinnedGroups',
-  [],
-  {
-    writeDefaults: false,
-  },
-)
+export type { MomentsPinnedGroup }
+export { MAX_MOMENTS_PINNED_GROUPS } from '~/utils/followingGroups'
 
 /** 动态卡片评论区上次选择的排序（0 最新，1 最热）；默认对齐 B 站原生按热度排序，新展开的评论区沿用该排序。 */
 export const momentCommentSort = useStorageLocal<0 | 1>('momentCommentSort', 1, {
@@ -610,6 +600,7 @@ export interface Settings {
   momentsShowUpList: boolean
   momentsShowPinnedUsers: boolean | null
   momentsShowPinnedGroups: boolean | null
+  momentsPinnedGroups: MomentsPinnedGroup[]
   momentsLayout: MomentsLayout
   momentsTabsPosition: TabsPosition
   /** 插件动态页与顶栏动态下拉从上次看到的位置开始加载 */
@@ -1046,6 +1037,7 @@ export const originalSettings: Settings = {
   momentsShowUpList: true,
   momentsShowPinnedUsers: null,
   momentsShowPinnedGroups: null,
+  momentsPinnedGroups: [],
   momentsLayout: normalizeMomentsLayout(),
   momentsTabsPosition: 'left',
   momentsStartFromLastSeen: true,
@@ -2221,6 +2213,7 @@ export const settings = useSettingsStorage(originalSettings, {
     if (!['1', '2', '3', '4'].includes(record.momentsGridColumns)) record.momentsGridColumns = '2'
     normalizeMomentsVisibility(value)
     record.momentsLayout = normalizeMomentsLayout(record.momentsLayout)
+    record.momentsPinnedGroups = normalizeMomentsPinnedGroups(record.momentsPinnedGroups) ?? []
     record.momentsBlockedUsers = normalizeMomentsBlockedUsers(record.momentsBlockedUsers)
 
     record.commentStaticFilterDisplayMode = normalizeCommentAiFilterDisplayMode(
@@ -2419,6 +2412,15 @@ export const settings = useSettingsStorage(originalSettings, {
         settings.value.gridColumns = migratedGridColumns
       })
     }
+  },
+})
+
+/** 与其他设置共用写入队列和云同步版本，分组选择与顺序作为一个字段更新。 */
+export const momentsPinnedGroups = computed<MomentsPinnedGroup[]>({
+  get: () => settings.value.momentsPinnedGroups,
+  set: (groups) => {
+    const next = normalizeMomentsPinnedGroups(groups)
+    if (next) settings.value.momentsPinnedGroups = next
   },
 })
 

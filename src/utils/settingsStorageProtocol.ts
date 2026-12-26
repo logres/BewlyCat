@@ -1,3 +1,4 @@
+import { normalizeMomentsPinnedGroups } from './followingGroups'
 import type { SettingsCloudSyncVersion } from './settingsCloudSyncProtocol'
 import {
   isSettingsCloudSyncField,
@@ -223,17 +224,32 @@ export function applySettingsStoragePatch(
 }
 
 export function parseStoredSettings(value: unknown): Record<string, unknown> {
+  return tryParseStoredSettings(value) ?? {}
+}
+
+/** 迁移时须区分空设置与无法解析的原始数据，避免用默认值覆盖损坏的设置。 */
+export function tryParseStoredSettings(value: unknown): Record<string, unknown> | null {
   if (typeof value === 'string') {
     try {
-      return parseStoredSettings(JSON.parse(value))
+      return tryParseStoredSettings(JSON.parse(value))
     } catch {
-      return {}
+      return null
     }
   }
 
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return {}
+  return isPlainObject(value) ? value : null
+}
 
-  return value as Record<string, unknown>
+function normalizeSettingValues(values: Record<string, unknown>) {
+  const result: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(values)) {
+    if (BLOCKED_KEYS.has(key)) continue
+    if (key === 'momentsPinnedGroups') {
+      const groups = normalizeMomentsPinnedGroups(value)
+      if (groups) result[key] = groups
+    } else result[key] = value
+  }
+  return result
 }
 
 export function normalizeSettingsStoragePatch(value: unknown): SettingsStoragePatch | null {
@@ -248,10 +264,7 @@ export function normalizeSettingsStoragePatch(value: unknown): SettingsStoragePa
   )
     return null
 
-  const patch = createEmptySettingsStoragePatch()
-  for (const [key, next] of Object.entries(candidate.set)) {
-    if (!BLOCKED_KEYS.has(key)) patch.set[key] = next
-  }
+  const patch: SettingsStoragePatch = { set: normalizeSettingValues(candidate.set), remove: [] }
   for (const key of candidate.remove) {
     if (typeof key === 'string' && !BLOCKED_KEYS.has(key)) patch.remove.push(key)
   }
@@ -272,10 +285,7 @@ export function normalizeSettingsStorageImportRequest(
   )
     return null
 
-  const settings: Record<string, unknown> = {}
-  for (const [key, next] of Object.entries(candidate.settings)) {
-    if (!BLOCKED_KEYS.has(key)) settings[key] = next
-  }
+  const settings = normalizeSettingValues(candidate.settings)
 
   return Object.keys(settings).length > 0 ? { settings } : null
 }

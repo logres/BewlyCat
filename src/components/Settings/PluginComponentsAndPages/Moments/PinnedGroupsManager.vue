@@ -2,8 +2,7 @@
 import { useI18n } from 'vue-i18n'
 import { useToast } from 'vue-toastification'
 
-import type { MomentsPinnedGroup } from '~/logic/storage'
-import { MAX_MOMENTS_PINNED_GROUPS, momentsPinnedGroups } from '~/logic/storage'
+import { MAX_MOMENTS_PINNED_GROUPS, momentsPinnedGroups as pinnedGroups } from '~/logic/storage'
 import api from '~/utils/api'
 import type { FollowingGroup, FollowingGroupsResult } from '~/utils/followingGroups'
 
@@ -14,13 +13,6 @@ const groups = ref<FollowingGroup[]>([])
 const loading = ref(false)
 const loadFailed = ref(false)
 const needLogin = ref(false)
-
-const pinnedGroups = computed<MomentsPinnedGroup[]>({
-  get: () => momentsPinnedGroups.value.slice(0, MAX_MOMENTS_PINNED_GROUPS),
-  set: (value) => {
-    momentsPinnedGroups.value = value.slice(0, MAX_MOMENTS_PINNED_GROUPS)
-  },
-})
 
 const pinnedGroupIds = computed(() => new Set(pinnedGroups.value.map((group) => group.tagid)))
 const reachedLimit = computed(() => pinnedGroups.value.length >= MAX_MOMENTS_PINNED_GROUPS)

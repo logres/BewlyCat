@@ -596,7 +596,7 @@ settings:
   moments_video_card_open_mode_opt:
     inherit: 跟隨動態卡片
   group_moments_pinned_groups: 固定追蹤分組
-  group_moments_pinned_groups_desc: 最多固定 2 個追蹤分組，設定僅儲存在本機。
+  group_moments_pinned_groups_desc: 最多固定 2 個追蹤分組。開啟「允許同步設定」後，固定的分組與順序會隨瀏覽器帳號同步。
   moments_pinned_groups: 固定的追蹤分組
   group_moments_pinned_users: 固定 UP 主
   group_moments_pinned_users_desc: 透過 UID 或暱稱管理置頂 UP 主，名單僅儲存在本機。

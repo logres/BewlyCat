@@ -599,7 +599,7 @@ settings:
   moments_video_card_open_mode_opt:
     inherit: Follow moment cards
   group_moments_pinned_groups: Pinned Following Groups
-  group_moments_pinned_groups_desc: Pin up to two following groups. Saved on this device only.
+  group_moments_pinned_groups_desc: Pin up to two following groups. When settings sync is enabled, your browser syncs the pinned groups and their order.
   moments_pinned_groups: Pinned following groups
   group_moments_pinned_users: Pinned Uploaders
   group_moments_pinned_users_desc: Manage pinned uploaders by UID or name. Saved on this device only.

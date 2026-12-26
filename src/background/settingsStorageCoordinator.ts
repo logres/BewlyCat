@@ -1,5 +1,6 @@
 import browser from 'webextension-polyfill'
 
+import { normalizeMomentsPinnedGroups } from '~/utils/followingGroups'
 import { onMessage } from '~/utils/messaging'
 import type {
   SettingsCloudSyncEntry,
@@ -45,6 +46,7 @@ import {
   SETTINGS_STORAGE_META_KEY,
   SETTINGS_STORAGE_PATCH_MESSAGE,
   SETTINGS_STORAGE_READ_MESSAGE,
+  tryParseStoredSettings,
 } from '~/utils/settingsStorageProtocol'
 
 export interface SettingsCloudSyncReconcileResult {
@@ -112,15 +114,6 @@ function createNextCloudVersion(meta: SettingsCloudSyncMeta): SettingsCloudSyncV
     counter: meta.cloudClock,
     deviceId: meta.deviceId,
   }
-}
-
-function applyCloudEntry(
-  settings: Record<string, unknown>,
-  field: string,
-  entry: SettingsCloudSyncEntry,
-) {
-  if (entry.deleted) Reflect.deleteProperty(settings, field)
-  else settings[field] = entry.value
 }
 
 function createUpload(
@@ -295,6 +288,50 @@ async function applyPatch(value: unknown): Promise<SettingsStoragePatchResponse>
   }
 }
 
+/** 旧版固定分组是独立的本地键。迁移本身不是用户编辑，已有云端版本优先。 */
+async function migrateLegacyMomentsPinnedGroups() {
+  const key = 'momentsPinnedGroups'
+  const legacy = (await browser.storage.local.get(key))[key]
+  if (legacy == null) return
+
+  let raw: unknown = legacy
+  if (typeof legacy === 'string') {
+    try {
+      raw = JSON.parse(legacy)
+    } catch {
+      return
+    }
+  }
+  const groups = normalizeMomentsPinnedGroups(raw)
+  if (!groups) return
+
+  const stored = await browser.storage.local.get([
+    SETTINGS_STORAGE_KEY,
+    SETTINGS_STORAGE_META_KEY,
+    SETTINGS_CLOUD_SYNC_META_KEY,
+  ])
+  const settings = tryParseStoredSettings(stored[SETTINGS_STORAGE_KEY] ?? {})
+  if (!settings) return
+  const { cloudMeta, cloudMetaChanged, writeMeta, writeMetaChanged } = completeStorageMeta(
+    stored[SETTINGS_STORAGE_META_KEY],
+    stored[SETTINGS_CLOUD_SYNC_META_KEY],
+  )
+  if (groups.length && !Object.hasOwn(settings, key) && !cloudMeta.fieldVersions[key]) {
+    await writeCloudMergeResult(
+      settings,
+      { ...settings, [key]: groups },
+      writeMeta,
+      writeMetaChanged,
+      JSON.stringify(serializeSettingsCloudSyncMeta(cloudMeta)),
+      cloudMeta,
+      cloudMetaChanged,
+    )
+  }
+
+  // 写入成功后再移除。即使中途退出，重试也不会覆盖新设置或恢复已取消的固定项。
+  await browser.storage.local.remove(key)
+}
+
 async function readSettings(): Promise<SettingsStoragePatchResponse> {
   const stored = await browser.storage.local.get([
     SETTINGS_STORAGE_KEY,
@@ -364,9 +401,14 @@ function applyRemoteWinner(
   field: string,
   remote: SettingsCloudSyncEntry,
 ) {
-  applyCloudEntry(settings, field, remote)
-  meta.fieldVersions[field] = remote.version
   meta.cloudClock = Math.max(meta.cloudClock, remote.version.counter)
+  if (remote.deleted) Reflect.deleteProperty(settings, field)
+  else if (field === 'momentsPinnedGroups') {
+    const groups = normalizeMomentsPinnedGroups(remote.value)
+    if (!groups) return
+    settings[field] = groups
+  } else settings[field] = remote.value
+  meta.fieldVersions[field] = remote.version
 }
 
 async function writeCloudMergeResult(
@@ -435,6 +477,13 @@ export function reconcileSettingsCloudSyncSnapshot(
       // read completed are marked by applyPatch and must not be overwritten by
       // the bootstrap snapshot.
       const bootstrapDirtyFields = new Set(Object.keys(cloudMeta.fieldVersions))
+      // 旧客户端的云端快照没有固定分组。只补齐缺失字段，云端显式清空也要生效。
+      if (
+        !cloudFields.has('momentsPinnedGroups') &&
+        normalizeMomentsPinnedGroups(settings.momentsPinnedGroups)?.length
+      )
+        bootstrapDirtyFields.add('momentsPinnedGroups')
+
       for (const remote of Object.values(cloudEntries))
         cloudMeta.cloudClock = Math.max(cloudMeta.cloudClock, remote.version.counter)
 
@@ -656,7 +705,10 @@ export function setupSettingsStorageCoordinator() {
 
   initialized = true
   browser.storage.onChanged.addListener(handleStorageReset)
-  onMessage(SETTINGS_STORAGE_READ_MESSAGE, readSettingsWithoutQueue)
+  const migration = enqueueSettingsWrite(migrateLegacyMomentsPinnedGroups).catch((error) =>
+    console.error('[BewlyCat] Failed to migrate pinned groups:', error),
+  )
+  onMessage(SETTINGS_STORAGE_READ_MESSAGE, () => migration.then(readSettingsWithoutQueue))
   onMessage(SETTINGS_STORAGE_PATCH_MESSAGE, (value) =>
     enqueueSettingsWrite(() => applyPatch(value)),
   )

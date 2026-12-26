@@ -19,6 +19,7 @@ import {
   videoCardContextMenuKeys,
   waitForInlineWallpaperMigration,
 } from '~/logic'
+import { normalizeMomentsPinnedGroups } from '~/utils/followingGroups'
 import type { LocalWallpaperData } from '~/utils/localWallpaper'
 import {
   convertLegacyUploadedWallpaper,
@@ -62,6 +63,7 @@ const structuredArrayKeys = new Set([
   'filterByTitle',
   'filterByUser',
   'homePageTabVisibilityList',
+  'momentsPinnedGroups',
   'recommendationModeSwitcherOptions',
   'topBarComponentsConfig',
   'topBarPinnedChannels',
@@ -96,6 +98,11 @@ function normalizeStructuredArray(key: string, value: unknown): NormalizedImport
   if (key === 'filterByTitle' || key === 'filterByUser') return normalizeFilterRules(value)
 
   if (!Array.isArray(value)) return { compatible: false }
+
+  if (key === 'momentsPinnedGroups') {
+    const groups = normalizeMomentsPinnedGroups(value)
+    return groups ? { compatible: true, value: groups } : { compatible: false }
+  }
 
   if (key === 'topBarPinnedChannels') {
     return value.every((item) => typeof item === 'string')

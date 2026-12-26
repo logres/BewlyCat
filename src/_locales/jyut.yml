@@ -625,7 +625,7 @@ settings:
   moments_video_card_open_mode_opt:
     inherit: 跟隨動態卡片
   group_moments_pinned_groups: 固定關注分組
-  group_moments_pinned_groups_desc: 最多可以固定 2 個關注分組，設定淨係保存喺本機。
+  group_moments_pinned_groups_desc: 最多可以固定 2 個關注分組。開啟「允許同步設定」後，固定嘅分組同次序會跟瀏覽器帳戶同步。
   moments_pinned_groups: 固定嘅關注分組
   group_moments_pinned_users: 固定 UP 主
   group_moments_pinned_users_desc: 用 UID 或暱稱管理置頂 UP 主，名單淨係保存喺本機。
